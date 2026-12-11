@@ -73,6 +73,47 @@ The cache API follows `init`, `alloc`, `write`, `access`, and `free`.
 SGLang retains responsibility for request scheduling, prefix matching,
 attention, and sampling.
 
+### DeepSeek-V4-Flash and GLM-5.2-FP8
+
+These experimental profiles use rank-local KV offload with one attention rank per
+data-parallel worker. Run one command at a time inside the patched v0.5.22
+environment. Point `--model-path` at the matching checkpoint if it is already
+available locally.
+
+For `deepseek-ai/DeepSeek-V4-Flash` on four B200 GPUs, UlaCache manages the C4
+history selected by the native indexer. C128 history, sliding-window KV,
+compression state, and indexer keys use their native pools.
+
+```bash
+ULACACHE_CONFIGURATION="$PWD/scripts/configs/models/deepseek-v4-flash.json" \
+python -m sglang.srt.ulacache.entry --model-path deepseek-ai/DeepSeek-V4-Flash \
+  --trust-remote-code --tp-size 4 --attn-dp-size 4 --moe-a2a-backend deepep \
+  --dsv4-attn-backend flashmla --dsv4-prefill-backend flashmla_sparse \
+  --context-length 32768 --max-running-requests 16 --chunked-prefill-size 1024 \
+  --max-prefill-tokens 1024 --disable-cuda-graph
+```
+
+For `zai-org/GLM-5.2-FP8` on eight H200 GPUs, SGLang loads the FP8 weights.
+The UlaCache DSA adapter stores BF16 latent KV records and uses native
+FlashMLA sparse prefill and decode. The dense-prefill threshold keeps short
+prompts on the same sparse reader.
+
+```bash
+ULACACHE_CONFIGURATION="$PWD/scripts/configs/models/glm-5.2-fp8.json" \
+SGLANG_DSA_PREFILL_DENSE_ATTN_KV_LEN_THRESHOLD=0 \
+python -m sglang.srt.ulacache.entry --model-path zai-org/GLM-5.2-FP8 \
+  --trust-remote-code --tp-size 8 --attn-dp-size 8 --kv-cache-dtype bf16 \
+  --dsa-prefill-backend flashmla_sparse --dsa-decode-backend flashmla_sparse \
+  --context-length 32768 --max-running-requests 32 --chunked-prefill-size 1024 \
+  --max-prefill-tokens 1024 --disable-cuda-graph
+```
+
+The capacity settings are starting values per rank. GPU validation is pending.
+To check a deployment, compare greedy output token IDs against native SGLang
+with the same weights, precision, attention backends, and parallelism. Include
+a prompt spanning several prefill chunks, decode across a C4 boundary, and
+repeat with a shared prefix. Measure throughput separately at equal concurrency.
+
 ## Experiments
 
 [scripts/README.md](scripts/README.md) describes the launch commands and

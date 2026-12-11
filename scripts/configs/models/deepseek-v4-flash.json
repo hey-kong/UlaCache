@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "framework_release": "v0.5.22",
+  "adapter": "paged",
+  "capacity": {
+    "device_token_capacity_per_owner": 65536,
+    "host_token_capacity_per_owner": 65536
+  },
+  "options": {
+    "managed_compression_ratios": [4],
+    "distributed_indexer": false,
+    "storage_owner_count": 1,
+    "maximum_padded_query_count": 8,
+    "maximum_write_record_count": 2048,
+    "maximum_prefill_record_count": 8192,
+    "maximum_selected_records": 512
+  }
+}
