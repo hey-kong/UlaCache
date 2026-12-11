@@ -1972,6 +1972,44 @@ index 948e9ee742324538246d64ea864760e63468913e..4363c35b4f688e787f768782c9a03a0e
          )
  
      def _compute_flashmla_metadata(self, cache_seqlens: torch.Tensor, seq_len_q: int):
+diff --git a/python/sglang/srt/layers/attention/dsv4/compressor_v2.py b/python/sglang/srt/layers/attention/dsv4/compressor_v2.py
+index 3afb09f3ff46ca50ea8c48d6c0eeaad21ddf5e73..ec873b448cb024834eae9dec6605abc0a86ef286 100644
+--- a/python/sglang/srt/layers/attention/dsv4/compressor_v2.py
++++ b/python/sglang/srt/layers/attention/dsv4/compressor_v2.py
+@@ -13,6 +13,7 @@ from sglang.kernels.ops.attention.dsv4 import (
+ )
+ from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
+ from sglang.srt.environ import envs
++from sglang.srt.mem_cache.native_sparse_cache_adapter import NativeFusedSparseCacheAdapter
+ 
+ if TYPE_CHECKING:
+     from sglang.srt.layers.attention.deepseek_v4_backend import DSV4Metadata
+@@ -226,6 +227,16 @@ class CompressorBackendMixin:
+             kv_layout = token_to_kv_pool.get_extra_key_layout(layer_id)
+             if hasattr(compress_kv_pool, "translate_loc_to_hisparse_device"):
+                 out_loc = compress_kv_pool._translate_loc_to_hisparse_device(out_loc)
++        managed_kv = (
++            not compressor.is_in_indexer
++            and isinstance(token_to_kv_pool, NativeFusedSparseCacheAdapter)
++            and token_to_kv_pool.manages_native_sparse_tier(layer_id, compressor.ratio)
++        )
++        if managed_kv:
++            # V2 takes compressed record IDs directly. Plan and indexer
++            # destinations remain in the native logical address space.
++            kv_cache, staging_rows = token_to_kv_pool.reserve_compressed_write(layer_id, out_loc)
++            out_loc = torch.where(out_loc > 0, staging_rows, 0)
+         self._forward_compress_all_in_one(
+             kv_score_buffer=state_pool.kv_score_buffer.kv_score,
+             kv_score_input=kv_score_input,
+@@ -251,6 +262,8 @@ class CompressorBackendMixin:
+                 None if kv_cache_rope is None else kv_cache_rope.view(dtype=torch.uint8)
+             ),
+         )
++        if managed_kv:
++            token_to_kv_pool.finish_native_fused_cache_write(layer_id)
+         online_c128_mtp = getattr(self, "online_c128_mtp", None)
+         if online_c128_mtp is not None:
+             online_c128_mtp.write_prefix_states(
 diff --git a/python/sglang/srt/layers/dcp/comm.py b/python/sglang/srt/layers/dcp/comm.py
 index 37018f0397cb4e97a97f9cd9cebb944ecec6206a..ab8ed4ff8d1983a656eb2ffd03084afea9775f0c 100644
 --- a/python/sglang/srt/layers/dcp/comm.py
@@ -4102,10 +4140,10 @@ index 5cc72238dc95956dc5919c0fb8ea6ac85c5c3972..d3721c76a73978d63a1b32fe471a95a8
          # k_only_sparse (index_k_pool holds only K; V is never read).
 diff --git a/python/sglang/srt/mem_cache/native_sparse_cache_adapter.py b/python/sglang/srt/mem_cache/native_sparse_cache_adapter.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..fa06ba1ac7edd17b58ba687247b0f3b7e2d89085
+index 0000000000000000000000000000000000000000..b3099bbea9dfb3878e52b6ddd1a805890e7a11ff
 --- /dev/null
 +++ b/python/sglang/srt/mem_cache/native_sparse_cache_adapter.py
-@@ -0,0 +1,60 @@
+@@ -0,0 +1,64 @@
 +"""Native execution boundaries for an independently managed sparse KV tier."""
 +
 +from abc import ABC, abstractmethod
@@ -4162,6 +4200,10 @@ index 0000000000000000000000000000000000000000..fa06ba1ac7edd17b58ba687247b0f3b7
 +    def prepare_native_fused_cache_write(self, layer_id: int, raw_write_locations: Any,
 +                                         logical_record_ids: Any) -> tuple[Any, Any]:
 +        """Bind native output pages and destinations, preserving padding validity."""
++
++    @abstractmethod
++    def reserve_compressed_write(self, layer_id: int, logical_record_ids: Any) -> tuple[Any, Any]:
++        """Reserve staging rows for a writer addressing compressed records directly."""
 +
 +    @abstractmethod
 +    def finish_native_fused_cache_write(self, layer_id: int) -> None:
@@ -10598,10 +10640,10 @@ index 0000000000000000000000000000000000000000..8dd4ac5801e20375f681105935af9752
 +    runpy.run_module('sglang.launch_server', run_name='__main__')
 diff --git a/python/sglang/srt/ulacache/native_paged_pool.py b/python/sglang/srt/ulacache/native_paged_pool.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..832239d0d6193de6baf94cba228b8aaf3eb05687
+index 0000000000000000000000000000000000000000..c7b2688e2461dcf34f9533fb9d0e43a87ad7639c
 --- /dev/null
 +++ b/python/sglang/srt/ulacache/native_paged_pool.py
-@@ -0,0 +1,305 @@
+@@ -0,0 +1,325 @@
 +"""Bind native compressed MLA pools to independent paged cache handles."""
 +
 +from dataclasses import dataclass, replace
@@ -10775,7 +10817,9 @@ index 0000000000000000000000000000000000000000..832239d0d6193de6baf94cba228b8aaf
 +            if not model_layers:
 +                return super()._make_kv_pool(**kwargs)
 +            owners = tuple(self.source_layer_of(layer) for layer in model_layers)
-+            selections = tuple(max(producer for producer in selection_producer_layers
++            # V4 C4 layers have independent indexers. Only V4.1 low-ratio
++            # layers share TopK from the model's index_source_layer_ids.
++            selections = model_layers if ratio == 4 else tuple(max(producer for producer in selection_producer_layers
 +                if producer <= layer and self.compression_ratios[producer] == ratio) for layer in model_layers)
 +            layout = create_native_paged_latent_layout(name=f'native_history_ratio_{ratio}',
 +                native_encoding='sglang.' + kwargs['kv_layout'].value + '.v1', native_layout=kwargs['kv_layout'],
@@ -10812,11 +10856,15 @@ index 0000000000000000000000000000000000000000..832239d0d6193de6baf94cba228b8aaf
 +        def manages_native_sparse_tier(self, layer_id, compression_ratio):
 +            return compression_ratio in self.native_paged_tiers
 +
-+        def prepare_native_fused_cache_write(self, layer_id, raw_write_locations, logical_record_ids):
++        def reserve_compressed_write(self, layer_id, logical_record_ids):
 +            ratio = self.compression_ratios[layer_id]
 +            pool = self.native_paged_tiers[ratio]
 +            layer = pool.cache_layers_by_model_layer[layer_id]
-+            pages, source_indices = pool.writer_staging.reserve_native_write(layer, logical_record_ids)
++            return pool.writer_staging.reserve_native_write(layer, logical_record_ids)
++
++        def prepare_native_fused_cache_write(self, layer_id, raw_write_locations, logical_record_ids):
++            ratio = self.compression_ratios[layer_id]
++            pages, source_indices = self.reserve_compressed_write(layer_id, logical_record_ids)
 +            # The original fused kernels use raw locations only for padding
 +            # validity and their KV destination (divided by ratio for c2).
 +            # Request/position state and the index-K locations remain native.
@@ -10886,6 +10934,20 @@ index 0000000000000000000000000000000000000000..832239d0d6193de6baf94cba228b8aaf
 +            group = None
 +            if owners > 1:
 +                group = get_parallel().attn_tp_group.cpu_group
++            if 4 in bounded.managed_compression_ratios:
++                from sglang.srt.layers.attention.dsv4.sparse_prefill_utils import use_dsv4_q8kv8_sparse_prefill
++                from sglang.srt.runtime_context import get_exec, get_memory
++                kernel = get_exec().kernel
++                if (kernel.dsv4_attn_backend != 'flashmla'
++                        or use_dsv4_q8kv8_sparse_prefill(kernel.dsv4_prefill_backend)
++                        or get_memory().enable_hisparse):
++                    raise ValueError('Managed C4 requires FlashMLA BF16 sparse prefill and exclusive KV ownership')
++                if owners != 1 or bounded.distributed_indexer:
++                    raise ValueError('Managed C4 requires rank-local attention and the native indexer')
++                if 4 not in self.model_config.compress_ratios:
++                    raise ValueError('This paged configuration requires C4 model layers')
++                if bounded.maximum_selected_records != self.model_config.hf_text_config.index_topk:
++                    raise ValueError('Managed C4 selection width must match the checkpoint index_topk')
 +            pool_class = create_native_paged_pool_class(bounded,
 +                tuple(self.model_config.hf_config.index_source_layer_ids), record_owner_process_group=group)
 +            if bounded.distributed_indexer and owners > 1 and not getattr(
