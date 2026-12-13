@@ -1,0 +1,159 @@
+{
+  "architectures": [
+    "GlmMoeDsaForCausalLM"
+  ],
+  "num_hidden_layers": 78,
+  "indexer_types": [
+    "full",
+    "full",
+    "full",
+    "shared",
+    "shared",
+    "shared",
+    "full",
+    "shared",
+    "shared",
+    "shared",
+    "full",
+    "shared",
+    "shared",
+    "shared",
+    "full",
+    "shared",
+    "shared",
+    "shared",
+    "full",
+    "shared",
+    "shared",
+    "shared",
+    "full",
+    "shared",
+    "shared",
+    "shared",
+    "full",
+    "shared",
+    "shared",
+    "shared",
+    "full",
+    "shared",
+    "shared",
+    "shared",
+    "full",
+    "shared",
+    "shared",
+    "shared",
+    "full",
+    "shared",
+    "shared",
+    "shared",
+    "full",
+    "shared",
+    "shared",
+    "shared",
+    "full",
+    "shared",
+    "shared",
+    "shared",
+    "full",
+    "shared",
+    "shared",
+    "shared",
+    "full",
+    "shared",
+    "shared",
+    "shared",
+    "full",
+    "shared",
+    "shared",
+    "shared",
+    "full",
+    "shared",
+    "shared",
+    "shared",
+    "full",
+    "shared",
+    "shared",
+    "shared",
+    "full",
+    "shared",
+    "shared",
+    "shared",
+    "full",
+    "shared",
+    "shared",
+    "shared"
+  ],
+  "index_topk": 2048,
+  "index_head_dim": 128,
+  "index_n_heads": 32,
+  "kv_lora_rank": 512,
+  "qk_rope_head_dim": 64,
+  "n_routed_experts": 1,
+  "first_k_dense_replace": 3,
+  "moe_intermediate_size": 2048,
+  "quantization_config": {
+    "quant_method": "compressed-tensors",
+    "format": "mixed-precision",
+    "ignore": [
+      "lm_head",
+      "re:.*\\.mlp\\.gate$"
+    ],
+    "config_groups": {
+      "int4": {
+        "format": "pack-quantized",
+        "targets": [
+          "re:.*\\.mlp\\.experts\\.\\d+\\.(gate|up|down)_proj$"
+        ],
+        "weights": {
+          "num_bits": 4,
+          "type": "int",
+          "symmetric": true,
+          "strategy": "group",
+          "group_size": 128,
+          "dynamic": false
+        },
+        "input_activations": {
+          "num_bits": 8,
+          "type": "float",
+          "strategy": "token",
+          "symmetric": true,
+          "dynamic": true
+        }
+      },
+      "fp8": {
+        "format": "float-quantized",
+        "targets": [
+          "re:.*\\.mlp\\.shared_experts\\.(gate|up|down)_proj$",
+          "re:.*\\.self_attn\\..*_proj$"
+        ],
+        "weights": {
+          "num_bits": 8,
+          "type": "float",
+          "symmetric": true,
+          "strategy": "block",
+          "block_structure": [
+            128,
+            128
+          ],
+          "dynamic": false
+        },
+        "input_activations": {
+          "num_bits": 8,
+          "type": "float",
+          "strategy": "token",
+          "symmetric": true,
+          "dynamic": true
+        }
+      }
+    },
+    "linear_fp8_config": {
+      "quant_method": "fp8",
+      "activation_scheme": "dynamic",
+      "fmt": "e4m3",
+      "weight_block_size": [
+        128,
+        128
+      ]
+    }
+  }
+}

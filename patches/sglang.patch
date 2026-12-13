@@ -2048,6 +2048,135 @@ index 37018f0397cb4e97a97f9cd9cebb944ecec6206a..ab8ed4ff8d1983a656eb2ffd03084afe
      )
  
      recv_output = recv_combined[:, :B, :, :D]
+diff --git a/python/sglang/srt/layers/quantization/compressed_tensors/compressed_tensors.py b/python/sglang/srt/layers/quantization/compressed_tensors/compressed_tensors.py
+index 9950075c4bc86dc4fadf48f35b462d6912d28a2a..cc88334751eac1a5a4051e833feb6942dbda88fa 100644
+--- a/python/sglang/srt/layers/quantization/compressed_tensors/compressed_tensors.py
++++ b/python/sglang/srt/layers/quantization/compressed_tensors/compressed_tensors.py
+@@ -189,6 +189,11 @@ class CompressedTensorsConfig(QuantizationConfig):
+             # If linear_fp8_config is set, use FP8 for linear layers
+             # This allows mixed quantization: experts with int4, linear layers with fp8
+             if self.linear_fp8_config is not None:
++                if self.mixed_w4a8 and should_ignore_layer(
++                    prefix, ignore=self.ignore + self.linear_fp8_config.ignored_layers,
++                    fused_mapping=self.packed_modules_mapping,
++                ):
++                    return UnquantizedLinearMethod()
+                 return Fp8LinearMethod(self.linear_fp8_config)
+             scheme = self.get_linear_scheme(layer=layer, layer_name=prefix)
+             if scheme is None:
+@@ -271,12 +276,30 @@ class CompressedTensorsConfig(QuantizationConfig):
+     @property
+     def weight_block_size(self) -> Optional[List[int]]:
+         """Get the weight block size from the quantization config."""
+-        if "Linear" in self.target_scheme_map:
+-            weights_config = self.target_scheme_map["Linear"].get("weights")
+-            if weights_config and hasattr(weights_config, "block_structure"):
+-                return weights_config.block_structure
++        if self.linear_fp8_config is not None:
++            return self.linear_fp8_config.weight_block_size
++        linear = self.target_scheme_map.get("Linear")
++        for scheme in (linear, *self.target_scheme_map.values()):
++            block = getattr((scheme or {}).get("weights"), "block_structure", None)
++            if block:
++                return block
+         return None
+ 
++    def can_fuse_shared_expert(self) -> bool:
++        # A single fused bank cannot carry both packed INT4 and block FP8.
++        return not self.mixed_w4a8
++
++    @property
++    def mixed_w4a8(self) -> bool:
++        return (
++            self.quant_format == "mixed-precision" or self.linear_fp8_config is not None
++        ) and any(
++            scheme and self._is_wint4afp8(
++                scheme.get("weights"), scheme.get("input_activations"), scheme.get("format")
++            )
++            for scheme in self.target_scheme_map.values()
++        )
++
+     @classmethod
+     def from_config(cls, config: Dict[str, Any]) -> CompressedTensorsConfig:
+         ignore: List[str] = cast(List[str], config.get("ignore", []))
+@@ -449,12 +472,15 @@ class CompressedTensorsConfig(QuantizationConfig):
+             and is_dynamic
+         )
+ 
+-    def _is_wint4afp8(self, weight_quant: BaseModel, input_quant: BaseModel) -> bool:
++    def _is_wint4afp8(
++        self, weight_quant: BaseModel, input_quant: BaseModel, group_format=None
++    ) -> bool:
+         """Detect W4AFP8: packed INT4 weights + 8-bit dynamic per-token activations."""
+         if weight_quant is None or input_quant is None:
+             return False
+         return (
+-            self.quant_format == CompressionFormat.pack_quantized.value
++            (group_format if group_format is not None else self.quant_format)
++            == CompressionFormat.pack_quantized.value
+             and weight_quant.num_bits == 4
+             and weight_quant.type == QuantizationType.INT
+             and weight_quant.symmetric
+@@ -970,7 +996,7 @@ class CompressedTensorsConfig(QuantizationConfig):
+                 raise NotImplementedError(
+                     "The W8A8Int8 Fused MoE scheme is implemented only for NPU for now."
+                 )
+-        elif self._is_wint4afp8(weight_quant, input_quant):
++        elif self._is_wint4afp8(weight_quant, input_quant, scheme_dict.get("format")):
+             # On NPU prefer the dedicated NPU W4A8Int8 path when activations are INT8.
+             if _is_npu and self._is_dynamic_token_w4a8(weight_quant, input_quant):
+                 logger.info_once("Using NPUCompressedTensorsW4A8Int8DynamicMoE")
+diff --git a/python/sglang/srt/layers/quantization/compressed_tensors/schemes/compressed_tensors_w4a8_fp8_moe.py b/python/sglang/srt/layers/quantization/compressed_tensors/schemes/compressed_tensors_w4a8_fp8_moe.py
+index 59bb910a3bc46265c6980ccffc218ff797b972c2..815ab38f102970573efdc79ed4365534b688df3f 100644
+--- a/python/sglang/srt/layers/quantization/compressed_tensors/schemes/compressed_tensors_w4a8_fp8_moe.py
++++ b/python/sglang/srt/layers/quantization/compressed_tensors/schemes/compressed_tensors_w4a8_fp8_moe.py
+@@ -11,7 +11,6 @@ import logging
+ from typing import TYPE_CHECKING
+ 
+ import torch
+-from compressed_tensors import CompressionFormat
+ 
+ from sglang.srt.layers.moe import MoeRunnerConfig
+ from sglang.srt.layers.quantization.compressed_tensors.schemes import (
+@@ -84,20 +83,18 @@ class CompressedTensorsW4AFP8MoE(CompressedTensorsMoEScheme):
+         input_quant,
+     ):
+         self.quant_config = quant_config
+-        config = self.quant_config.target_scheme_map["Linear"].get("weights")
+-        self.num_bits = config.num_bits
+-        self.packed_factor = 32 // config.num_bits
+-        self.group_size = config.group_size
++        # get_moe_scheme has already verified the matched group's format.
++        if (not weight_quant.symmetric or weight_quant.num_bits != 4
++                or weight_quant.group_size != 128):
++            raise ValueError("CUTLASS W4A8 requires symmetric INT4 groups of 128")
++        if quant_config.mixed_w4a8 and input_quant.type != "float":
++            raise ValueError("Mixed CUTLASS W4A8 requires dynamic FP8 activations")
++        self.num_bits = weight_quant.num_bits
++        self.packed_factor = 32 // self.num_bits
++        self.group_size = weight_quant.group_size
+         self.weight_quant = weight_quant
+         self.input_quant = input_quant
+ 
+-        assert config.symmetric, "Only symmetric quantization is supported"
+-        assert (
+-            self.quant_config.quant_format == CompressionFormat.pack_quantized.value
+-        ), (
+-            f"W4AFP8MoE requires pack-quantized format, got {self.quant_config.quant_format}"
+-        )
+-
+     @classmethod
+     def get_min_capability(cls) -> int:
+         return 90
+@@ -114,6 +111,8 @@ class CompressedTensorsW4AFP8MoE(CompressedTensorsMoEScheme):
+ 
+         from sglang.srt.layers.moe.fused_moe_triton import FusedMoeWeightScaleSupported
+ 
++        if hidden_size % self.group_size or intermediate_size_per_partition % self.group_size:
++            raise ValueError("TP split crosses a packed W4A8 quantization group")
+         # Weights in checkpoint (non-transposed) layout: [E, N, K // pack_factor]
+         # This matches the pack-quantized checkpoint format directly.
+         w13_weight = torch.nn.Parameter(
 diff --git a/python/sglang/srt/managers/load_snapshot.py b/python/sglang/srt/managers/load_snapshot.py
 index 7830129f0839afa07bc62f854e1849683f6a37bb..00c0e7ee8799012903f3460433af1b0793fe1f67 100644
 --- a/python/sglang/srt/managers/load_snapshot.py
@@ -4683,6 +4812,179 @@ index f96fad1076093128a86c950819ae6104cfd6567c..f457be8755d67eec240a17d1063ac871
                  )
                  if dcp_comm_backend in ("a2a", "fi_a2a"):
                      # A2A exchange of head partials + LSE, then local Triton combine.
+diff --git a/python/sglang/srt/models/deepseek_common/deepseek_weight_loader.py b/python/sglang/srt/models/deepseek_common/deepseek_weight_loader.py
+index 774f325b7c752410768bc92ac588b6d484656a96..360523aa470512d3d82e493119e67ae1f8607e16 100644
+--- a/python/sglang/srt/models/deepseek_common/deepseek_weight_loader.py
++++ b/python/sglang/srt/models/deepseek_common/deepseek_weight_loader.py
+@@ -265,6 +265,12 @@ class DeepseekV2WeightLoaderMixin:
+         with concurrent.futures.ThreadPoolExecutor() as executor:
+             futures = []
+             params_dict = dict(self.named_parameters())
++            shards = None
++            if (not is_nextn and getattr(self.quant_config, "mixed_w4a8", False)
++                    and self.config.architectures[0] == "GlmMoeDsaForCausalLM"):
++                from .glm_w4a8 import GLMShards
++
++                shards = GLMShards(params_dict, self.config, self.quant_config.weight_block_size)
+             indexer_present_prefixes = {
+                 n.rsplit(".indexer.", 1)[0] for n in params_dict if ".indexer." in n
+             }
+@@ -330,6 +336,14 @@ class DeepseekV2WeightLoaderMixin:
+                 ):
+                     continue
+ 
++                if shards and (".indexer.wk." in name or ".indexer.weights_proj." in name):
++                    fused = name.rsplit(".indexer.", 1)[0] + ".indexer.wk_weights_proj.weight"
++                    if fused in params_dict and params_dict[fused].dtype == torch.bfloat16:
++                        shards.index(name, loaded_weight)
++                        if name.endswith(".weight_scale"):
++                            # This fused BF16 destination consumes a block FP8 pair.
++                            name += "_inv"
++
+                 # CUDA fuses wk + weights_proj into one bf16 wk_weights_proj; the
+                 # helper returns True once it has consumed the shard.
+                 if (
+@@ -361,6 +375,9 @@ class DeepseekV2WeightLoaderMixin:
+                     # Skip loading extra bias for GPTQ models.
+                     if name.endswith(".bias") and name not in params_dict:
+                         continue
++                    if shards:
++                        name = shards.resolve(name)
++                        shards.claim(name, shard_id)
+                     param = params_dict[name]
+                     weight_loader = param.weight_loader
+                     maybe_executor_submit(
+@@ -381,6 +398,8 @@ class DeepseekV2WeightLoaderMixin:
+                         name = name.replace(weight_name, param_name)
+                         if name not in params_dict:
+                             continue
++                        if shards:
++                            shards.claim(name, (expert_id, shard_id))
+                         param = params_dict[name]
+                         weight_loader = param.weight_loader
+                         maybe_executor_submit(
+@@ -412,6 +431,11 @@ class DeepseekV2WeightLoaderMixin:
+                         if fuse_qkv_a_proj and (
+                             "q_a_proj" in name or "kv_a_proj_with_mqa" in name
+                         ):
++                            if shards:
++                                part = "q_a_proj" if "q_a_proj" in name else "kv_a_proj_with_mqa"
++                                fused = shards.resolve(name.replace(part, "fused_qkv_a_proj_with_mqa"))
++                                name = fused.replace("fused_qkv_a_proj_with_mqa", part)
++                                shards.claim(fused, part)
+                             cached_a_proj[name] = _clone_if_runai_streamed_tensor(
+                                 loaded_weight
+                             )
+@@ -461,6 +485,8 @@ class DeepseekV2WeightLoaderMixin:
+                                         "fused_qkv_a_proj_with_mqa",
+                                     )
+                                 )
++                                if shards:
++                                    shards.claim(param_name)
+                                 param = params_dict[param_name]
+ 
+                                 weight_loader = getattr(
+@@ -486,6 +512,11 @@ class DeepseekV2WeightLoaderMixin:
+                                             f"{scale[0]}_proj", "attn_mqa"
+                                         )
+                                         break
++                            if shards:
++                                name = shards.resolve(name)
++                                if name not in params_dict:
++                                    raise KeyError(f"Unknown GLM W4A8 weight {name}")
++                                shards.claim(name)
+                             if name not in params_dict:
+                                 # modelopt ckpt contains not needed weights for MTP module:
+                                 # model.decoder.self_attn.attn_mqa.v_scale and
+@@ -508,6 +539,8 @@ class DeepseekV2WeightLoaderMixin:
+             for future in concurrent.futures.as_completed(futures):
+                 future.result()
+ 
++        if shards:
++            shards.finish(pending_indexer_wk, cached_a_proj)
+         self.post_load_weights(is_nextn=is_nextn, weight_names=weight_names)
+ 
+     def _initialize_nextn_conf(self, is_nextn: bool) -> NextNConfig:
+diff --git a/python/sglang/srt/models/deepseek_common/glm_w4a8.py b/python/sglang/srt/models/deepseek_common/glm_w4a8.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..dadc73b6e4ef61665616257e4c798a2cb6bb730d
+--- /dev/null
++++ b/python/sglang/srt/models/deepseek_common/glm_w4a8.py
+@@ -0,0 +1,74 @@
++"""Load-time checks for GLM compressed-tensors W4A8, before any async copy."""
++
++import torch
++
++
++class GLMShards:
++    def __init__(self, params, config, block_size):
++        if tuple(block_size or ()) != (128, 128):
++            raise ValueError("Mixed GLM requires 128x128 FP8 blocks")
++        self.params = params
++        self.config = config
++        self.seen = set()
++        self.index_rows = {}
++
++    def resolve(self, name):
++        if name in self.params or ".experts." in name:
++            return name
++        stem, _, suffix = name.rpartition(".")
++        other = {"weight_scale": "weight_scale_inv", "weight_scale_inv": "weight_scale"}
++        if suffix not in other:
++            return name
++        target = stem + "." + other[suffix]
++        scale = self.params.get(target)
++        weight = self.params.get(stem + ".weight")
++        if (scale is None or scale.ndim != 2 or scale.dtype != torch.float32
++                or weight is None or weight.dtype != torch.float8_e4m3fn):
++            return name
++        return target
++
++    def claim(self, name, shard=None):
++        key = (name, shard)
++        if key in self.seen:
++            raise ValueError(f"Duplicate GLM weight shard {key}")
++        self.seen.add(key)
++
++    def index(self, name, tensor):
++        stem, kind = name.rsplit(".", 1)
++        if kind in ("weight_scale", "weight_scale_inv"):
++            if tensor.ndim != 2 or tensor.dtype != torch.float32:
++                raise ValueError(f"Invalid indexer block scale {name}")
++            kind = "scale"
++        elif kind != "weight" or tensor.dtype not in (torch.bfloat16, torch.float8_e4m3fn):
++            raise ValueError(f"Invalid indexer tensor {name}")
++        self.claim(stem, kind)
++        rows = self.config.index_head_dim if stem.endswith(".wk") else self.config.index_n_heads
++        cols = self.config.hidden_size
++        expected = (rows, cols) if kind == "weight" else ((rows + 127) // 128, (cols + 127) // 128)
++        if tuple(tensor.shape) != expected:
++            raise ValueError(f"Invalid indexer shape {name}, expected {expected}")
++        if kind == "weight":
++            self.index_rows[stem] = tensor.dtype == torch.float8_e4m3fn
++
++    def finish(self, pending, cached):
++        if pending or cached:
++            raise ValueError("Incomplete fused indexer or Q/KV pair")
++        for name in self.params:
++            if name.endswith(".indexer.wk_weights_proj.weight"):
++                for projection in ("wk", "weights_proj"):
++                    stem = name.replace("wk_weights_proj.weight", projection)
++                    if self.index_rows.get(stem) != ((stem, "scale") in self.seen):
++                        raise ValueError(f"Missing or incompatible fused weight {stem}")
++                continue
++            if ".experts." in name:
++                if name.endswith("_weight_shape"):
++                    continue  # Optional compressed-tensors shape metadata.
++                parts = ("w1", "w3") if ".w13_" in name else ("w2",)
++                shards = ((i, part) for i in range(self.config.n_routed_experts) for part in parts)
++            elif ".gate_up_proj." in name:
++                shards = (0, 1)
++            else:
++                shards = (None,)
++            for shard in shards:
++                if (name, shard) not in self.seen:
++                    raise ValueError(f"Missing GLM weight {name} shard {shard}")
 diff --git a/python/sglang/srt/models/deepseek_v2.py b/python/sglang/srt/models/deepseek_v2.py
 index 4255da8467b22ccccdfdde01a9ef7806553af045..d7757cc6f8bc2cc10634d7aec4983a9a33545d54 100644
 --- a/python/sglang/srt/models/deepseek_v2.py
@@ -5219,10 +5521,10 @@ index 0000000000000000000000000000000000000000..cb0b721bd1c7c9cfce8fa11c9921193b
 +    main()
 diff --git a/python/sglang/srt/ulacache/entry.py b/python/sglang/srt/ulacache/entry.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..67766d2afd9bea965d6aecdfaf796fdae9a19ba1
+index 0000000000000000000000000000000000000000..91fa02f9ba311873de0ed960f05337f86c03e5e7
 --- /dev/null
 +++ b/python/sglang/srt/ulacache/entry.py
-@@ -0,0 +1,166 @@
+@@ -0,0 +1,181 @@
 +"""Native SGLang entry; cache settings come from explicit launch arguments/env."""
 +
 +import hashlib
@@ -5247,10 +5549,14 @@ index 0000000000000000000000000000000000000000..67766d2afd9bea965d6aecdfaf796fda
 +    return value
 +
 +
-+def validate_snapshot_bank_identity(bank, fingerprint):
++def validate_snapshot_bank_identity(bank, fingerprint, *, tp4=False):
 +    """Reject a mismatched existing KV bank before any model weights load."""
 +    for path in Path(bank).glob("*/SNAPSHOT.json"):
 +        metadata = json.loads(path.read_text())
++        if tp4:
++            from ulacache.tools.snapshot.tp4 import validate_tp4_prefix
++
++            validate_tp4_prefix(metadata, fingerprint)
 +        if metadata.get("complete") and metadata.get("model_fingerprint") != fingerprint:
 +            raise ValueError(
 +                f"KV bank {path.parent} uses model fingerprint "
@@ -5321,6 +5627,11 @@ index 0000000000000000000000000000000000000000..67766d2afd9bea965d6aecdfaf796fda
 +    else:
 +        raise ValueError("UlaCache serving requires an explicit ULACACHE_CONFIGURATION")
 +
++    if os.environ.get("ULACACHE_H20_FRAMEWORK"):
++        from sglang.srt.ulacache.h20_audit import install as install_h20_audit
++
++        install_h20_audit()
++
 +    if pd_requested:
 +        from sglang.srt.ulacache.pd_record_adapter import configure_native_launch
 +
@@ -5333,6 +5644,11 @@ index 0000000000000000000000000000000000000000..67766d2afd9bea965d6aecdfaf796fda
 +        fingerprint = benchmark_model_fingerprint(model)
 +        bank = os.environ["ULACACHE_BENCH_KV_DIR"]
 +        mtp = os.environ["ULACACHE_BENCH_SPEC"] == "on"
++        tp4 = os.environ.get("ULACACHE_BENCH_WORLD_SIZE") == "4"
++        if tp4:
++            if mtp or (phase == "fill" and kind != "native") or (phase == "decode" and kind != "tp_udcache"):
++                raise ValueError("Expected a canonical native TP4 fill and target-only owner replay")
++            validate_snapshot_bank_identity(bank, fingerprint, tp4=True)
 +        if phase == "fill":
 +            from sglang.srt.ulacache.matrix_prefix_save_adapter import (
 +                install,
@@ -5340,7 +5656,7 @@ index 0000000000000000000000000000000000000000..67766d2afd9bea965d6aecdfaf796fda
 +            )
 +
 +            config = dict(
-+                path=bank,
++                path=bank, tp4=tp4,
 +                mtp=mtp,
 +                model_fingerprint=fingerprint,
 +                source_manifest_sha256=hashlib.sha256(
@@ -5349,12 +5665,13 @@ index 0000000000000000000000000000000000000000..67766d2afd9bea965d6aecdfaf796fda
 +            )
 +            (install if mtp else install_native)(config)
 +        else:
-+            validate_snapshot_bank_identity(bank, fingerprint)
++            if not tp4:
++                validate_snapshot_bank_identity(bank, fingerprint)
 +            from sglang.srt.ulacache.matrix_prefix_load_adapter import install
 +
 +            install(
 +                dict(
-+                    bank=bank,
++                    bank=bank, tp4=tp4,
 +                    model_fingerprint=fingerprint,
 +                    cache_kind=kind,
 +                    mtp=mtp,
@@ -5389,6 +5706,135 @@ index 0000000000000000000000000000000000000000..67766d2afd9bea965d6aecdfaf796fda
 +    install_bindings()
 +    if __name__ == "__main__":
 +        runpy.run_module("sglang.launch_server", run_name="__main__")
+diff --git a/python/sglang/srt/ulacache/h20_audit.py b/python/sglang/srt/ulacache/h20_audit.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..5f67f9290cbbf47a00707f2cd3c708d28f1f9f07
+--- /dev/null
++++ b/python/sglang/srt/ulacache/h20_audit.py
+@@ -0,0 +1,123 @@
++"""Opt-in GLM diagnostics, installed by the entry in every spawned process."""
++
++from functools import wraps
++import inspect
++import json
++import os
++from pathlib import Path
++import sys
++
++
++def install():
++    import torch
++    import sglang
++    from sglang.srt.layers.attention.dsa_backend import DeepseekSparseAttnBackend
++    from sglang.srt.model_executor.model_runner import ModelRunner
++    from sglang.srt.runtime_context import get_parallel, get_spec, get_exec
++    from sglang.srt.ulacache import v0522_fp8_loading
++    from sglang.srt.ulacache.v0522_owner_tp import check_owner_group
++    from sglang.srt.models.deepseek_common import deepseek_weight_loader as loader
++
++    root = Path(os.environ["ULACACHE_H20_FRAMEWORK"]) / "python/sglang"
++    if ("sitecustomize" in sys.modules or not Path(__file__).resolve().is_relative_to(root)
++            or not Path(loader.__file__).resolve().is_relative_to(root)):
++        raise RuntimeError("Expected clean workers using the installed patched checkout")
++    binding = v0522_fp8_loading.install()
++    original_load, original_forward = ModelRunner.load_model, ModelRunner.forward
++    audit = Path(os.environ["UDCACHE_MATRIX_AUDIT_DIR"])
++    trace = os.environ.get("ULACACHE_H20_TRACE")
++    state = dict(step=0, replay=False, topk=None)
++
++    @wraps(original_load)
++    def load(runner, *args, **kwargs):
++        from sgl_kernel import cutlass_w4a8_moe_mm, get_cutlass_w4a8_moe_mm_data
++        from sglang.srt.layers.quantization.compressed_tensors.schemes.compressed_tensors_w4a8_fp8_moe import (
++            CompressedTensorsW4AFP8MoE,
++        )
++
++        inspect.signature(cutlass_w4a8_moe_mm).bind(*range(13))
++        inspect.signature(get_cutlass_w4a8_moe_mm_data).bind(*range(9))
++        parallel = get_parallel()
++        check_owner_group(parallel, parallel.attn_tp_group, parallel.tp_group)
++        rank = parallel.tp_rank
++        if (parallel.tp_size != 4 or runner.is_draft_worker or get_spec().speculative_algorithm is not None
++                or torch.cuda.get_device_capability(runner.gpu_id) != (9, 0)):
++            raise RuntimeError("Expected a single SM90 TP4 target worker group")
++        result = original_load(runner, *args, **kwargs)
++        hf = runner.model_config.hf_config
++        schemes = [m for m in runner.model.modules() if isinstance(
++            getattr(m, "scheme", None), CompressedTensorsW4AFP8MoE)]
++        converted = [m for m in runner.model.modules() if getattr(m, "is_w4afp8_converted", False)]
++        if (not converted or len(schemes) != len(converted)
++                or len(converted) != hf.num_hidden_layers - hf.first_k_dense_replace
++                or any(m.w13_weight_packed.dtype != torch.int8 or m.w2_weight_packed.dtype != torch.int8
++                       for m in converted)):
++            raise RuntimeError("Expected every routed layer to use packed CUTLASS W4A8")
++        audit.mkdir(parents=True, exist_ok=True)
++        row = dict(rank=rank, device=torch.cuda.get_device_name(), pid=os.getpid(),
++                   revision=os.environ["ULACACHE_H20_REVISION"], sglang=sglang.__version__,
++                   loader=loader.__file__, binding=binding, attention_ranks=parallel.attn_tp_group.ranks,
++                   moe_tp=parallel.moe_tp_size, packed_layers=len(converted), schemes=len(schemes),
++                   algorithm=get_spec().speculative_algorithm, peak_load_bytes=torch.cuda.max_memory_allocated(),
++                   prefill=get_exec().kernel.dsa_prefill_backend, decode=get_exec().kernel.dsa_decode_backend)
++        (audit / f"worker.rank{rank}.json").write_text(json.dumps(row))
++        if trace and rank == 0:
++            Path(trace).mkdir(parents=True, exist_ok=True)
++            state["topk"] = torch.full((hf.num_hidden_layers, hf.index_topk), -2,
++                                       dtype=torch.int32, device=runner.device)
++        return result
++
++    if trace:
++        original_decode = DeepseekSparseAttnBackend.forward_decode
++        signature = inspect.signature(original_decode)
++
++        @wraps(original_decode)
++        def decode(*args, **kwargs):
++            target = state["topk"]
++            if target is not None:
++                bound = signature.bind(*args, **kwargs).arguments
++                indices = bound.get("topk_indices")
++                if indices is not None:
++                    # Captured D2D operation. Read the original logical slot IDs
++                    # before the owner cache maps them into a resident window.
++                    target[bound["layer"].layer_id].copy_(indices[0].flatten())
++            return original_decode(*args, **kwargs)
++
++        DeepseekSparseAttnBackend.forward_decode = decode
++
++    @wraps(original_forward)
++    def forward(runner, forward_batch, *args, **kwargs):
++        result = original_forward(runner, forward_batch, *args, **kwargs)
++        is_decode = forward_batch.forward_mode.is_decode()
++        if is_decode and result.can_run_graph and not state["replay"]:
++            rank = get_parallel().tp_rank
++            (audit / f"replay.rank{rank}.json").write_text(json.dumps(dict(
++                rank=rank, batch=forward_batch.batch_size,
++                peak_bytes=torch.cuda.max_memory_allocated())))
++            state["replay"] = True
++        topk = state["topk"]
++        if topk is not None and forward_batch.batch_size == 1:
++            logits = getattr(result.logits_output, "next_token_logits", None)
++            if logits is not None and logits.numel():
++                length = int(forward_batch.seq_lens[0])
++                positions = None
++                if is_decode:
++                    request = forward_batch.req_pool_indices[0]
++                    slots = runner.req_to_token_pool.req_to_token[request, :length].cpu().long()
++                    physical = topk.cpu().long()
++                    if (physical == -2).any():
++                        raise RuntimeError("Incomplete TopK diagnostic capture")
++                    ordered, permutation = slots.sort()
++                    valid = physical >= 0
++                    offsets = torch.searchsorted(ordered, physical[valid])
++                    if not torch.equal(ordered[offsets], physical[valid]):
++                        raise RuntimeError("TopK selected a slot outside the live request")
++                    positions = physical.clone()
++                    positions[valid] = permutation[offsets]
++                state["step"] += 1
++                torch.save(dict(length=length, logits=logits[-1].float().cpu(), topk=positions,
++                                graph=bool(result.can_run_graph)),
++                           Path(trace) / ("step%07d.pt" % state["step"]))
++        return result
++
++    ModelRunner.load_model, ModelRunner.forward = load, forward
 diff --git a/python/sglang/srt/ulacache/hisparse_pending_buffer_adapter.py b/python/sglang/srt/ulacache/hisparse_pending_buffer_adapter.py
 new file mode 100644
 index 0000000000000000000000000000000000000000..e995f96892ec2e87dab836c9d7d49e2cc7dd7cea
@@ -7280,10 +7726,10 @@ index 0000000000000000000000000000000000000000..db7a7dfffd481ee7ad90abe3df010e6d
 +    return dict(receipt, boundary='Drained native in_place pause acknowledgement')
 diff --git a/python/sglang/srt/ulacache/matrix_prefix_load_adapter.py b/python/sglang/srt/ulacache/matrix_prefix_load_adapter.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..1eab122ae08a3213f5068022a4228720f65a3a62
+index 0000000000000000000000000000000000000000..5fb809990c15502838845da908c7e75fce4e9a29
 --- /dev/null
 +++ b/python/sglang/srt/ulacache/matrix_prefix_load_adapter.py
-@@ -0,0 +1,382 @@
+@@ -0,0 +1,392 @@
 +"""Restore canonical records and native continuation before native decode."""
 +from contextlib import ExitStack
 +import hashlib
@@ -7345,6 +7791,9 @@ index 0000000000000000000000000000000000000000..1eab122ae08a3213f5068022a4228720
 +        path = root / f"{kind}.cohort{state['cohort']:06d}.rank{torch.distributed.get_rank()}.json"
 +        temporary = path.with_suffix(".tmp")
 +        value = dict(value, request_cohort=value.get("request_cohort", state.get("request_cohort")))
++        if config.get("tp4"):
++            value.update(global_rank=torch.distributed.get_rank(),
++                         world_size=torch.distributed.get_world_size())
 +        temporary.write_text(json.dumps(value, indent=2) + "\n")
 +        temporary.replace(path)
 +
@@ -7530,6 +7979,13 @@ index 0000000000000000000000000000000000000000..1eab122ae08a3213f5068022a4228720
 +            meta = json.loads((root / "SNAPSHOT.json").read_text())
 +            if not meta["complete"] or meta["key"] != key or meta["model_fingerprint"] != config["model_fingerprint"]:
 +                raise ValueError("Snapshot source fingerprint differs")
++            if config.get("tp4"):
++                from ulacache.tools.snapshot.tp4 import validate_tp4_prefix
++
++                validate_tp4_prefix(meta, config["model_fingerprint"])
++                if (torch.distributed.get_world_size() != 4 or get_parallel().attn_tp_size != 4
++                        or get_parallel().attn_tp_rank != torch.distributed.get_rank()):
++                    raise ValueError("Wrong TP4 restore process group")
 +            source_reader = SnapshotReader(root / "target")
 +            saved = source_reader.requests[0]
 +            if saved.key != key or tuple(req.origin_input_ids) != saved.input_ids:
@@ -7668,10 +8124,10 @@ index 0000000000000000000000000000000000000000..1eab122ae08a3213f5068022a4228720
 +    ModelRunner.forward = forward
 diff --git a/python/sglang/srt/ulacache/matrix_prefix_save_adapter.py b/python/sglang/srt/ulacache/matrix_prefix_save_adapter.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..720778d57b8cbad133b0db57fa799dc4ef2f5e73
+index 0000000000000000000000000000000000000000..7ab50ac282ab44062fe69518aeb2d0a3e01b69d8
 --- /dev/null
 +++ b/python/sglang/srt/ulacache/matrix_prefix_save_adapter.py
-@@ -0,0 +1,113 @@
+@@ -0,0 +1,120 @@
 +"""Native DPA prefill hook supplying target/draft records to library snapshot IO."""
 +import hashlib
 +import json
@@ -7776,6 +8232,13 @@ index 0000000000000000000000000000000000000000..720778d57b8cbad133b0db57fa799dc4
 +                history_rows=request.next_position, target=commit, draft=None,
 +                model_fingerprint=config["model_fingerprint"], source_manifest_sha256=config["source_manifest_sha256"],
 +                source_rank=torch.distributed.get_rank(), boundary="Original native final prefill result, before KV release")
++            if config.get("tp4"):
++                from ulacache.tools.snapshot.tp4 import validate_tp4_prefix
++
++                meta.update(world_size=torch.distributed.get_world_size(),
++                    attn_tp_size=get_parallel().attn_tp_size,
++                    row_bytes=row_bytes, page_size=pool.page_size)
++                validate_tp4_prefix(meta, config["model_fingerprint"])
 +            tmp = root / "SNAPSHOT.tmp"
 +            tmp.write_text(json.dumps(meta, indent=2) + "\n")
 +            tmp.replace(root / "SNAPSHOT.json")
@@ -12500,10 +12963,10 @@ index 0000000000000000000000000000000000000000..0c4122d9464e47f98d75eb45c70862cb
 +    register('ulacache_native_linear_dsa_mtp', accepts)
 diff --git a/python/sglang/srt/ulacache/pd_owner_adapter.py b/python/sglang/srt/ulacache/pd_owner_adapter.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..a9360cb57c36290ce044687aafe887270965d071
+index 0000000000000000000000000000000000000000..2067bcec8cd904e3c074bbaf5f3d067a38cd5276
 --- /dev/null
 +++ b/python/sglang/srt/ulacache/pd_owner_adapter.py
-@@ -0,0 +1,119 @@
+@@ -0,0 +1,160 @@
 +"""Explicit native TP owner-pool and Mooncake receive wiring before capture.
 +
 +This module supplies framework bindings only. Residency, Index ownership,
@@ -12516,12 +12979,16 @@ index 0000000000000000000000000000000000000000..a9360cb57c36290ce044687aafe88727
 +_binding = None
 +
 +
-+def install(*, on_publication=None, model_layout=None, target_cache_installer=None):
++def install(*, on_publication=None, model_layout=None, target_cache_installer=None, target_only=False):
 +    """Bind the existing owner receiver; full-model validation remains required."""
 +    global _binding
 +    if on_publication is not None and not callable(on_publication):
 +        raise TypeError('The publication observer must be callable')
++    if target_only and (model_layout is not None or target_cache_installer is None):
++        raise ValueError("Target-only TP4 requires the configured v0.5.22 owner pool")
 +    if _binding is not None:
++        if target_only != (_binding["native_allocation_page_size"] == 256):
++            raise ValueError("Cannot replace the native owner PD topology")
 +        if on_publication is not None:
 +            raise ValueError('Configure the publication observer during the first installation')
 +        return _binding
@@ -12566,7 +13033,7 @@ index 0000000000000000000000000000000000000000..a9360cb57c36290ce044687aafe88727
 +        if not callable(target_cache_installer):
 +            raise TypeError('The native target-cache installer must be callable')
 +        target_cache_installer()
-+    bind_native_pd_index_elision(configurator, get_memory, get_parallel, get_disagg)
++    bind_native_pd_index_elision(configurator, get_memory, get_parallel, get_disagg, tp4=target_only)
 +    bind_native_pd_state_compaction(transfer_utils, StateType.DSA, decode, prefill)
 +    original_extra = MooncakeKVManager.maybe_send_extra
 +
@@ -12589,18 +13056,47 @@ index 0000000000000000000000000000000000000000..a9360cb57c36290ce044687aafe88727
 +        if not native.is_draft_worker:
 +            if get_disagg().disaggregation_mode != 'decode':
 +                raise ValueError('Native owner reception requires a decode-only worker')
++            if target_only and (pool._flowkv_storage_size != 4 or pool.flowkv_layout.row_bytes != 656):
++                raise ValueError("Expected four striped owners and scaled656 records")
 +            bind_native_owner_receive_storage(pool, record_capacity=capacity,
 +                allocate_host_record_storage=FlowKVHostRecordPool)
 +        return pool
 +
 +    configurator.KVCacheConfigurator._build_dsa_kv_pool = build
++    if target_only and os.environ.get("ULACACHE_PD_AUDIT_DIR"):
++        import json
++        from pathlib import Path
++
++        def audit(request, records):
++            rank = get_parallel().attn_tp_rank
++            root = Path(os.environ["ULACACHE_PD_AUDIT_DIR"])
++            root.mkdir(parents=True, exist_ok=True)
++            with (root / f"receive.rank{rank}.jsonl").open("a") as stream:
++                stream.write(json.dumps(dict(room=request.req.bootstrap_room, rank=rank,
++                    received_records=records, owners=4, draft=False,
++                    source="mooncake_owner_window", published_before_commit=True)) + "\n")
++            if on_publication is not None:
++                on_publication(request, records)
++    else:
++        audit = on_publication
++
 +    bind_native_owner_pd_queues(decode.DecodePreallocQueue, decode.DecodeTransferQueue,
 +        FlowKVHostTokenToKVPoolAllocator, dsa_state_type=StateType.DSA,
-+        on_publication=on_publication)
++        on_publication=audit, target_only=target_only)
 +
 +    def accepts(server_args):
 +        config = memory_hook.resolving_view(server_args)
 +        model = memory_hook.model_config_of(server_args)
++        if target_only:
++            from sglang.srt.ulacache.v0522_owner_tp import configuration
++            from sglang.srt.ulacache.pd_owner_capability import supports_owner_tp4_pd
++
++            return supports_owner_tp4_pd(config, model, owner=configuration(),
++                resolved_attention_tp_size=attn_tp_size_of(config),
++                is_dsa=is_deepseek_dsa(model.hf_config), cuda_platform=is_cuda(),
++                deferred_remote_release=os.environ.get("SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE") == "1",
++                receive_binding_installed=getattr(decode.DecodePreallocQueue,
++                    "_ulacache_owner_receive_bound", False))
 +        return supports_owner_tp_pd_mtp(config, model,
 +            resolved_attention_tp_size=attn_tp_size_of(config), model_layout=model_layout,
 +            is_dsa=is_deepseek_dsa(model.hf_config), cuda_platform=is_cuda(),
@@ -12608,8 +13104,11 @@ index 0000000000000000000000000000000000000000..a9360cb57c36290ce044687aafe88727
 +            receive_binding_installed=(getattr(decode.DecodePreallocQueue,
 +                '_ulacache_owner_receive_bound', False) is True))
 +
-+    register_memory('ulacache_native_owner_pd_mtp', accepts)
-+    register_radix('ulacache_native_owner_pd_mtp', accepts)
++    if target_only:
++        register_memory("ulacache_glm_tp4_target_pd", accepts)
++    else:
++        register_memory('ulacache_native_owner_pd_mtp', accepts)
++        register_radix('ulacache_native_owner_pd_mtp', accepts)
 +    configurator._ulacache_pd_record_adapter_bound = True
 +    _binding = dict(installed=True, native_allocation_page_size=512,
 +        native_transfer_page_size=64, maximum_running_requests=128,
@@ -12617,6 +13116,11 @@ index 0000000000000000000000000000000000000000..a9360cb57c36290ce044687aafe88727
 +        verify_query_upper_bound=512, receive_record_capacity=capacity,
 +        publication_observer_enabled=on_publication is not None,
 +        full_model_or_performance_accepted=False)
++    if target_only:
++        _binding = dict(installed=True, native_allocation_page_size=256,
++            native_transfer_page_size=64, receive_record_capacity=capacity,
++            publication_observer_enabled=audit is not None, target_only=True,
++            full_model_or_performance_accepted=False)
 +    if model_layout is not None:
 +        _binding.update(model_layout=model_layout.evidence(),
 +            maximum_running_requests=model_layout.request_capacity,
@@ -12625,10 +13129,10 @@ index 0000000000000000000000000000000000000000..a9360cb57c36290ce044687aafe88727
 +    return _binding
 diff --git a/python/sglang/srt/ulacache/pd_owner_capability.py b/python/sglang/srt/ulacache/pd_owner_capability.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..f1b747952d2d60c86b8418a4f1160d63800edc59
+index 0000000000000000000000000000000000000000..2f935663eb5d65ac9dc0f39e9068fe122ea0e74d
 --- /dev/null
 +++ b/python/sglang/srt/ulacache/pd_owner_capability.py
-@@ -0,0 +1,59 @@
+@@ -0,0 +1,100 @@
 +"""Validation predicates for an explicitly installed native TP owner receiver."""
 +
 +
@@ -12688,12 +13192,53 @@ index 0000000000000000000000000000000000000000..f1b747952d2d60c86b8418a4f1160d63
 +        and getattr(model, 'qk_rope_head_dim', None) == 64
 +        and getattr(hf, 'num_hidden_layers', None) == 78
 +        and getattr(hf, 'index_share_for_mtp_iteration', False) is True)
++
++
++def supports_owner_tp4_pd(config, model, *, owner, is_dsa, cuda_platform,
++                          deferred_remote_release, receive_binding_installed,
++                          resolved_attention_tp_size):
++    """Target-only GLM DSA. Read the versioned owner settings separately from ServerArgs."""
++    if not all(value is True for value in (
++        is_dsa, cuda_platform, deferred_remote_release, receive_binding_installed,
++        owner.enabled, owner.index_sharding, owner.cpu_offload, bool(owner.prefetch),
++    )):
++        return False
++    if (owner.native_kv_format != "scaled656" or owner.owner_index_draft
++            or resolved_attention_tp_size != 4 or getattr(config, "attn_tp_size", 4) not in (None, 4)):
++        return False
++    required = {
++        "device": "cuda", "tp_size": 4, "dp_size": 1, "attn_dp_size": 1,
++        "attn_cp_size": 1, "dcp_size": 1, "pp_size": 1, "ep_size": 1,
++        "moe_dp_size": 1, "page_size": 64, "kv_cache_dtype": "fp8_e4m3",
++        "dsa_decode_backend": "flashmla_kv", "dsa_prefill_backend": "flashmla_kv",
++        "disaggregation_mode": "decode", "disaggregation_transfer_backend": "mooncake",
++        "disaggregation_decode_enable_radix_cache": False, "disable_radix_cache": True,
++        "disaggregation_decode_extra_slots": 0,
++        "disaggregation_decode_host_receive_threshold": 1.0,
++        "enable_pdmux": False, "disable_overlap_schedule": True,
++        "enable_two_batch_overlap": False, "enable_hisparse": False,
++        "enable_hierarchical_cache": False, "enable_unified_memory": False,
++        "enable_unified_cache_external_linker": False, "enable_memory_saver": False,
++        "speculative_algorithm": None, "speculative_draft_model_path": None,
++        "speculative_num_steps": None, "speculative_eagle_topk": None,
++        "speculative_num_draft_tokens": None, "speculative_adaptive": False,
++    }
++    for field, expected in required.items():
++        actual = getattr(config, field, object())
++        if type(actual) is not type(expected) or actual != expected:
++            return False
++    hf = model.hf_config
++    return (config.moe_dense_tp_size in (None, 4)
++            and type(config.max_running_requests) is int and config.max_running_requests > 0
++            and hf.architectures[0] == "GlmMoeDsaForCausalLM"
++            and model.kv_lora_rank == 512 and model.qk_rope_head_dim == 64
++            and getattr(hf, "index_kpool", 1) == 1)
 diff --git a/python/sglang/srt/ulacache/pd_owner_queue_bindings.py b/python/sglang/srt/ulacache/pd_owner_queue_bindings.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..8ce9d2342e2c060f45e97bad7e45576d881d1ab7
+index 0000000000000000000000000000000000000000..8a5ff069b8a60183d3b70b01b5eda81017fdc6a3
 --- /dev/null
 +++ b/python/sglang/srt/ulacache/pd_owner_queue_bindings.py
-@@ -0,0 +1,116 @@
+@@ -0,0 +1,142 @@
 +"""Explicit native PD queue hooks for an already-bound owner receive pool.
 +
 +This module does not select pools, size memory, enable a CLI capability or
@@ -12702,12 +13247,12 @@ index 0000000000000000000000000000000000000000..8ce9d2342e2c060f45e97bad7e45576d
 +
 +
 +def bind_native_owner_pd_queues(prealloc_class, transfer_class, allocator_class,
-+                               *, dsa_state_type, on_publication=None):
++                               *, dsa_state_type, on_publication=None, target_only=False):
 +    """Bind native admission/publication and acknowledged allocation retirement.
 +
 +    The caller must bind target storage before constructing a preallocation
 +    queue. Its native initializer registers all target/draft KV and Index banks.
-+    Allocation superpages remain512 records; transport pages remain64 records.
++    Each allocation superpage contains one page64 per owner.
 +    """
 +    if getattr(prealloc_class, '_ulacache_owner_receive_bound', False):
 +        raise ValueError('Owner receive queues are bound once per process')
@@ -12725,9 +13270,22 @@ index 0000000000000000000000000000000000000000..8ce9d2342e2c060f45e97bad7e45576d
 +        pool = token_to_kv_pool_allocator.get_kvcache()
 +        if getattr(pool, 'pd_receive_window', None) is None:
 +            raise ValueError('Bind owner target storage before native queue registration')
-+        bind_native_owner_draft_receive(pool, draft_token_to_kv_pool)
-+        return initialize(self, req_to_token_pool, token_to_kv_pool_allocator,
-+                          draft_token_to_kv_pool, *args, **kwargs)
++        if target_only:
++            if draft_token_to_kv_pool is not None or pool.pd_receive_window.degree != 4:
++                raise ValueError("TP4 target reception cannot register draft banks")
++        else:
++            bind_native_owner_draft_receive(pool, draft_token_to_kv_pool)
++        result = initialize(self, req_to_token_pool, token_to_kv_pool_allocator,
++                            draft_token_to_kv_pool, *args, **kwargs)
++        if target_only and (
++                not self.transfer_queue.enable_deferred_kv_release
++                or not self.kv_manager.enable_deferred_decode_kv_release
++                or self.kv_manager.attn_tp_size != 4
++                or self.kv_manager.attn_tp_rank != pool.flowkv_rank
++                or self.kv_manager.kv_args.page_size != 64
++                or self.kv_manager.kv_args.state_types != [dsa_state_type]):
++            raise RuntimeError("TP4 requires matching Mooncake ranks, page64 DSA and remote retirement")
++        return result
 +
 +    def allocatable_tokens(self, *args, **kwargs):
 +        result = token_budget(self, *args, **kwargs)
@@ -12747,6 +13305,19 @@ index 0000000000000000000000000000000000000000..8ce9d2342e2c060f45e97bad7e45576d
 +            raise ValueError('Native owner reception requires its DSA state metadata')
 +        logical_pages = kv_indices[::window.page_size]//window.page_size
 +        room = request.req.bootstrap_room
++        if target_only:
++            import torch
++
++            if (not room or request.req.kv.cache_protected_len
++                    or window.rank != pool.flowkv_rank or window.degree != 4
++                    or not kv_indices.numel()):
++                raise ValueError("Unexpected TP4 room, prefix or owner rank")
++            if state_indices[state_index].tolist() != logical_pages.cpu().tolist():
++                raise ValueError("Native Index and MLA must name identical logical pages")
++            rows = torch.arange(kv_indices.numel(), device=kv_indices.device)
++            expected = logical_pages[rows // window.page_size] * window.page_size + rows % window.page_size
++            if not torch.equal(kv_indices, expected):
++                raise ValueError("Native TP4 destination is not a sequence of page64 rows")
 +        window.reserve(room, logical_pages, record_count=kv_indices.numel())
 +        try:
 +            mapped = native_index_receive_state_indices(window, room, state_indices,
@@ -12944,10 +13515,10 @@ index 0000000000000000000000000000000000000000..3ca5a68b7d6a5cdf65268fd2e2e19a4a
 +    return len(pages)
 diff --git a/python/sglang/srt/ulacache/pd_record_adapter.py b/python/sglang/srt/ulacache/pd_record_adapter.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..9eac7a09016488e2a817b219d942ab4c7ae00ce9
+index 0000000000000000000000000000000000000000..f871e98e2720de705ea7f979afda52b7c034242a
 --- /dev/null
 +++ b/python/sglang/srt/ulacache/pd_record_adapter.py
-@@ -0,0 +1,339 @@
+@@ -0,0 +1,383 @@
 +"""Native PD shared-Index bindings and bounded DPA CPU record reception.
 +
 +Attention, quantization, Mooncake transport and the native deferred-release
@@ -12970,7 +13541,11 @@ index 0000000000000000000000000000000000000000..9eac7a09016488e2a817b219d942ab4c
 +    parser.add_argument("--disaggregation-mode", default="null")
 +    parser.add_argument("--disaggregation-transfer-backend", default="mooncake")
 +    parser.add_argument("--attn-dp-size", type=int, default=1)
-+    options, _ = parser.parse_known_args(arguments)
++    parser.add_argument("--tp-size", "--tp", type=int)
++    for flag in ("dp-size", "attn-cp-size", "dcp-size", "ep-size", "pp-size", "moe-dp-size"):
++        parser.add_argument("--" + flag, type=int, default=1)
++    parser.add_argument("--moe-dense-tp-size", type=int)
++    options, rest = parser.parse_known_args(arguments)
 +    if options.disaggregation_mode == "null":
 +        return
 +    if options.disaggregation_mode not in ("prefill", "decode"):
@@ -12978,6 +13553,32 @@ index 0000000000000000000000000000000000000000..9eac7a09016488e2a817b219d942ab4c
 +    if options.disaggregation_transfer_backend != "mooncake":
 +        if configuration is not None:
 +            raise NotImplementedError("UlaCache record reception currently binds Mooncake")
++        return
++    if options.tp_size == 4:
++        receiver = options.disaggregation_mode == "decode"
++        if (options.attn_dp_size != 1 or options.dp_size != 1 or options.attn_cp_size != 1
++                or options.dcp_size != 1 or options.ep_size != 1 or options.pp_size != 1
++                or options.moe_dp_size != 1 or options.moe_dense_tp_size not in (None, 4)
++                or any(item.startswith(("--speculative-", "--draft-", "--enable-mtp")) for item in rest)
++                or environment.get("ULACACHE_NATIVE_PD_LINEAR_MTP")
++                or (configuration is None and receiver)
++                or (configuration is not None and (not receiver or configuration.adapter != "native_tp"
++                    or configuration.framework_release != "v0.5.22"))):
++            raise NotImplementedError("TP4 PD requires native P and target-only native_tp D")
++        required = {
++            "ULACACHE_PD_CACHE_KIND": "ulacache" if receiver else "native",
++            "ULACACHE_PD_ATTENTION_MODE": "tp",
++            "SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE": "1",
++        }
++        if any(environment.get(k, v) != v for k, v in required.items()):
++            raise ValueError("TP4 PD conflicts with an inherited transport setting")
++        environment.update(required)
++        if receiver:
++            from sglang.srt.ulacache.pd_owner_adapter import install as install_owner
++
++            install_owner(target_cache_installer=lambda: None, target_only=True)
++        else:
++            install_tp4_sender()
 +        return
 +    if configuration is not None and (
 +            configuration.adapter != "native_dpa" or options.attn_dp_size != 8
@@ -13000,7 +13601,21 @@ index 0000000000000000000000000000000000000000..9eac7a09016488e2a817b219d942ab4c
 +    install(target_cache_installer=(lambda: None) if configuration is not None else None)
 +
 +
-+def bind_native_pd_index_elision(configurator, get_memory, get_parallel, get_disagg):
++def install_tp4_sender():
++    """A standard MLA sender registers only full Index banks, with original layer IDs."""
++    from sglang.srt.disaggregation import decode, prefill, utils
++    from sglang.srt.disaggregation.base.conn import StateType
++    from sglang.srt.mem_cache import kv_cache_configurator as configurator
++    from sglang.srt.runtime_context import get_memory, get_parallel, get_disagg
++
++    if getattr(configurator, "_ulacache_pd_record_adapter_bound", False):
++        raise ValueError("Another PD adapter owns the sender")
++    bind_native_pd_index_elision(configurator, get_memory, get_parallel, get_disagg, tp4=True)
++    bind_native_pd_state_compaction(utils, StateType.DSA, decode, prefill)
++    configurator._ulacache_pd_record_adapter_bound = True
++
++
++def bind_native_pd_index_elision(configurator, get_memory, get_parallel, get_disagg, *, tp4=False):
 +    """Retain native shared-TopK ownership for DPA/TP8 PD and HiSparse.
 +
 +    Pool sizing and construction consult this same predicate. HiSparse's host
@@ -13019,7 +13634,7 @@ index 0000000000000000000000000000000000000000..9eac7a09016488e2a817b219d942ab4c
 +            and ((disagg.disaggregation_mode in ("prefill", "decode")
 +                  and disagg.disaggregation_transfer_backend == "mooncake")
 +                 or (disagg.disaggregation_mode == "null" and memory.enable_hisparse))
-+            and parallel.attn_tp_size in (1, 8)
++            and parallel.attn_tp_size in ((4,) if tp4 else (1, 8))
 +            and parallel.attn_cp_size == parallel.pp_size == 1)
 +
 +    configurator._should_elide_dsa_index_k = elide
@@ -15730,7 +16345,7 @@ index 0000000000000000000000000000000000000000..db3f8f3cff0b402dae3d192853eed04e
 +    forward_mha.DeepseekMHAForwardMixin._get_mla_kv_buffer_from_fp8_for_dsa=read
 diff --git a/python/sglang/srt/ulacache/v0522_fp8_loading.py b/python/sglang/srt/ulacache/v0522_fp8_loading.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..97a900b442a5c294de7626d2dcba468f6dac9792
+index 0000000000000000000000000000000000000000..a7d2a444724246fe97db0ba4a1d6cc39d2d3d118
 --- /dev/null
 +++ b/python/sglang/srt/ulacache/v0522_fp8_loading.py
 @@ -0,0 +1,45 @@
@@ -15742,7 +16357,7 @@ index 0000000000000000000000000000000000000000..97a900b442a5c294de7626d2dcba468f
 +from ulacache.tools.fp8_loading import aligned_fp32_scales, dequantize_aligned_rows
 +
 +FP8_SHA = '31ee485f151f504d70a7c7e7e99d067d8fc412c9c3434ce0336545927b0585e6'
-+LOADER_SHA = '34d73d632b1311f4013f4ca636a1324a67198a8695e086aaef0cec325d76edde'
++LOADER_SHA = '09e75db2ef0b94526dbd268e6ba57409e1b4b57f330253baf60a9082c42f9869'
 +_binding = None
 +_converter = None
 +
@@ -15781,10 +16396,10 @@ index 0000000000000000000000000000000000000000..97a900b442a5c294de7626d2dcba468f
 +    return dict(_binding)
 diff --git a/python/sglang/srt/ulacache/v0522_owner_tp.py b/python/sglang/srt/ulacache/v0522_owner_tp.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..ed82fd831538098bd7cddbe67d378f14aa916539
+index 0000000000000000000000000000000000000000..e75f7c4554721f1c4884a07d00f0a7246a169ebd
 --- /dev/null
 +++ b/python/sglang/srt/ulacache/v0522_owner_tp.py
-@@ -0,0 +1,291 @@
+@@ -0,0 +1,327 @@
 +"""Startup configuration for the version-pinned SGLang owner-TP adapter.
 +
 +This module contains no cache or attention implementation. The framework
@@ -15943,17 +16558,53 @@ index 0000000000000000000000000000000000000000..ed82fd831538098bd7cddbe67d378f14
 +        dsa_decode_score_mode="cp" if cfg.enabled and cfg.index_sharding else "replicated"))
 +
 +
++def check_owner_group(parallel, attention, tensor):
++    width = parallel.tp_size
++    if (width not in (4, 8) or parallel.attn_tp_size != width
++            or parallel.attn_dp_size != 1 or parallel.attn_cp_size != 1
++            or parallel.attn_dcp_size != 1 or parallel.pp_size != 1
++            or parallel.moe_ep_size != 1 or parallel.dp_size != 1
++            or parallel.moe_tp_size != width or parallel.moe_dense_tp_size not in (None, width)):
++        raise NotImplementedError("Owner TP requires TP4/TP8, EP1/DP1/CP1/DCP1/PP1")
++    if (not 0 <= parallel.tp_rank < width or parallel.attn_tp_rank != parallel.tp_rank
++            or attention.world_size != width or tensor.world_size != width
++            or attention.rank_in_group != parallel.tp_rank or tensor.rank_in_group != parallel.tp_rank
++            or list(attention.ranks) != list(tensor.ranks)
++            or len(set(attention.ranks)) != width):
++        raise ValueError("Attention and owner TP ranks must match in order")
++
++
++def check_shared_index(hf, window):
++    roles = hf.indexer_types
++    if (not roles or len(roles) != hf.num_hidden_layers or roles[0] != "full"
++            or set(roles) - {"full", "shared"} or not 0 < hf.index_topk <= window
++            or hf.index_head_dim != 128 or hf.index_n_heads <= 0):
++        raise ValueError("Invalid native shared Index geometry or prefill window")
++
++
 +def validate_native_context(kvc):
 +    """Check the actual resolved target context before allocating storage."""
 +    from sglang.srt.runtime_context import get_parallel, get_spec
 +    from ulacache.speculative import LinearVerifyConfig
 +
 +    parallel, execution, spec = get_parallel(), get_exec(), get_spec()
-+    if (parallel.tp_size != 8 or parallel.attn_tp_size != 8
-+            or parallel.attn_dp_size != 1 or parallel.attn_cp_size != 1
-+            or parallel.attn_dcp_size != 1 or parallel.pp_size != 1
-+            or parallel.moe_ep_size != 1):
-+        raise NotImplementedError("This binding requires TP8/EP1/DP1/CP1/DCP1/PP1")
++    from sglang.srt.distributed.parallel_state import get_attn_tp_group, get_tp_group
++
++    check_owner_group(parallel, get_attn_tp_group(), get_tp_group())
++    if parallel.tp_size == 4:
++        import torch
++
++        cfg = configuration()
++        if (cfg.native_kv_format != "scaled656" or kvc.pool_page_size != 64
++                or kvc.kv_cache_dtype != torch.float8_e4m3fn or not cfg.index_sharding
++                or not cfg.cpu_offload or not cfg.prefetch or cfg.owner_index_draft
++                or spec.speculative_algorithm is not None
++                or torch.cuda.get_device_capability(kvc.gpu_id) != (9, 0)):
++            raise NotImplementedError("TP4 requires SM90 scaled656 page64 owner Index, CPU KV, prefetch and no draft")
++        hf = kvc.model_config.hf_config
++        if hf.architectures[0] != "GlmMoeDsaForCausalLM":
++            raise NotImplementedError("TP4 owner storage is scoped to GLM DSA")
++        check_shared_index(hf, cfg.prefill_window_rows)
 +    if kvc.is_draft_worker or not kvc.use_mla_backend or kvc.is_hybrid_swa:
 +        raise NotImplementedError("Owner-TP storage is a target-only native MLA pool")
 +    from ulacache.storage.layout import NativeMLARecord

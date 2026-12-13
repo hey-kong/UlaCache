@@ -11,8 +11,8 @@ from ulacache.compiler import cache_once, load_jit
 
 @cache_once
 def _module(world):
-    if world != 8:
-        raise ValueError("The H200 compact Index transport requires eight ranks")
+    if world not in (4, 8):
+        raise ValueError("The SM90 compact Index transport requires four or eight ranks")
     source = "csrc/flashag/h200/compact_adapter.cuh"
     return load_jit(
         "udcache_index_ragged_v1",

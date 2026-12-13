@@ -48,6 +48,17 @@ def main(args):
         requests = requests[: args.limit]
     started = time.monotonic()
 
+    def check_prefix(receipt, row):
+        if getattr(args, "world_size", 8) == 4:
+            from ulacache.tools.snapshot.tp4 import validate_tp4_prefix
+
+            validate_tp4_prefix(receipt, args.model_fingerprint)
+            digest = hashlib.sha256(
+                json.dumps(row["input_ids"], separators=(",", ":")).encode()
+            ).hexdigest()
+            if digest != receipt["input_ids_sha256"]:
+                raise ValueError("TP4 snapshot token IDs differ from the dataset")
+
     def capture(item):
         index, row = item
         path = (
@@ -57,6 +68,7 @@ def main(args):
         )
         if path.exists():
             receipt = json.loads(path.read_text())
+            check_prefix(receipt, row)
             assert receipt["complete"] and receipt["key"] == row["key"]
             assert receipt["input_ids_sha256"] == row.get(
                 "input_ids_sha256", receipt["input_ids_sha256"]
@@ -99,6 +111,7 @@ def main(args):
         assert receipt["complete"] and receipt["input_ids_sha256"] == row.get(
             "input_ids_sha256", receipt["input_ids_sha256"]
         )
+        check_prefix(receipt, row)
         assert receipt["first_output_token"] == result["output_ids"][0]
         save(
             args.out / (hashlib.sha256(row["key"].encode()).hexdigest() + ".json"),
@@ -167,4 +180,9 @@ if __name__ == "__main__":
     parser.add_argument("--attn-dp-size", type=int, choices=(1, 8), default=8)
     parser.add_argument("--batch-size", type=int)
     parser.add_argument("--limit", type=int)
-    main(parser.parse_args())
+    parser.add_argument("--world-size", type=int, choices=(4, 8), default=8)
+    parser.add_argument("--model-fingerprint")
+    args = parser.parse_args()
+    if args.world_size == 4 and (args.attn_dp_size != 1 or not args.model_fingerprint):
+        parser.error("TP4 requires attention DP1 and --model-fingerprint")
+    main(args)

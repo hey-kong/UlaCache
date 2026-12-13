@@ -14,7 +14,7 @@ from .b300_layout import (
     wire_packs as wire_packs,
 )
 
-SUPPORTED_WORLD_SIZES = (8,)
+SUPPORTED_WORLD_SIZES = (4, 8)
 compact_only = True
 
 
@@ -27,6 +27,13 @@ class Band(NamedTuple):
 
 
 POLICY_BY_WORLD = {
+    # SM90 TP4 has a smaller SM budget. Stay within one CTA per H20 SM
+    # even for the largest spinning grid. Compact rows require D31 at all sizes.
+    4: (
+        Band(64 * 1024, 820, "tp4_small", 8, 256),
+        Band(1024 * 1024, 820, "tp4_medium", 32, 256),
+        Band(16384 * 1024, 820, "tp4_large", 64, 256),
+    ),
     8: (
         Band(4 * 1024, 800, "ag_ll", 16, 256),
         Band(32 * 1024, 820, "ag_d31_n", 8, 256),

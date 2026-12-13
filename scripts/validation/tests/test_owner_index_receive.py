@@ -21,7 +21,7 @@ def make_index_window(monkeypatch):
 
     monkeypatch.setattr(torch, 'empty', empty)
 
-    def make(rank=0):
+    def make(rank=0, degree=8):
         events = []
         monkeypatch.setattr(torch.cuda, 'current_stream',
             lambda device: SimpleNamespace(synchronize=lambda: events.append('sync')))
@@ -44,7 +44,7 @@ def make_index_window(monkeypatch):
             _drain_transfers=lambda: events.append('drain'))
         cache = SimpleNamespace(_execution_engine=engine,
             cache_specification=SimpleNamespace(storage_layout=SimpleNamespace(records_per_page=64)))
-        window = OwnerIndexRecordReceiveWindow(cache, degree=8, rank=rank,
+        window = OwnerIndexRecordReceiveWindow(cache, degree=degree, rank=rank,
             record_capacity=640, allocate_host_record_storage=host_storage,
             device='cpu', copy_chunk_records=17)
         return window, events
@@ -147,3 +147,48 @@ def test_aborted_index_receive_retains_common_lease_and_preserves_canonical_byte
     window.logical_pages_freed([9])
     assert window.available_records == 576
     assert torch.all(bank == 0xDB) and events == []
+
+
+@pytest.mark.parametrize("rank", range(4))
+def test_tp4_no_draft_two_rooms_and_unaligned_chunks(make_index_window, rank):
+    window, events = make_index_window(rank, degree=4)
+    index = torch.full((4, PAGE_BYTES), 0xDB, dtype=torch.uint8)
+    infos = window.add_index_page_banks("target", [index])
+    assert infos()[2] == [PAGE_BYTES]
+    assert window.contiguous_buffer_infos()[2] == [64 * 5] * 3
+    first = window.reserve(11, torch.tensor([4, 5, 6, 7, 8]), record_count=267)
+    late = window.reserve(12, torch.tensor([12, 13]), record_count=65)
+    assert not set(first.pages).intersection(late.pages)
+    with pytest.raises(ValueError):
+        window.reserve(11, torch.tensor([9]), record_count=1)
+    source = window._pending[11]["source_rows"]
+    # Transfer completes out of order, with a final incomplete page.
+    for chunk in (source[200:], source[:67], source[67:200]):
+        for layer in range(3):
+            window.storage.storage[layer, chunk] = ((chunk[:, None] + layer) % 251).byte()
+    index_source = window._index_banks["target"]["storage"].storage[0]
+    index_source.copy_(torch.arange(index_source.numel()).reshape(index_source.shape).byte())
+    plan = plan_index_record_copies(range(256, 523), source.tolist(), degree=4, rank=rank)
+    oracle = bytearray(index.flatten().tolist())
+    publish_index_record_bytes(bytes(index_source.flatten().tolist()), oracle, plan,
+                               transport_quiesced=True)
+    assert window.publish(11) == 267
+    assert events == ["drain", "sync"]
+    assert bytes(index.flatten().tolist()) == oracle
+    for slot in range(256 + rank, 523, 4):
+        for layer in range(3):
+            location = window.engine.directory[min(layer, 1), slot // 4].item()
+            data = (window.engine.gpu[layer, location] if location >= 0 else
+                    window.engine.host.storage[layer, -location - 2])
+            assert data.tolist() == [(slot - 256 + layer) % 251] * 5
+    # Cancellation is not a remote-write retirement. An old writer may still
+    # touch the lease before the last logical page is acknowledged and freed.
+    window.logical_pages_freed([12])
+    again = window.reserve(11, torch.tensor([4, 5]), record_count=90)
+    assert set(again.pages).isdisjoint(late.pages)
+    window.storage.storage[:, late.pages[1] * 64].fill_(0xFF)
+    window.logical_pages_freed([13])
+    with pytest.raises(ValueError, match="stale"):
+        window.pages.release(late, transport_quiesced=True)
+    window.logical_pages_freed([4, 5])
+    assert window.available_records == 640

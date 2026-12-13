@@ -73,6 +73,13 @@ The cache API follows `init`, `alloc`, `write`, `access`, and `free`.
 SGLang retains responsibility for request scheduling, prefix matching,
 attention, and sampling.
 
+### Experimental GLM-5.3-W4A8 on H20
+
+See the [TP4 validation guide](docs/glm53-w4a8-h20.md) for the native SGLang
+control, four-owner UlaCache, saved-prefix Decode and separate Mooncake
+Prefill/Decode services. Hardware and original-checkpoint qualification are
+pending. The paper measurements above apply to the original configurations.
+
 ### DeepSeek-V4-Flash and GLM-5.2-FP8
 
 These experimental profiles use rank-local KV offload with one attention rank per
