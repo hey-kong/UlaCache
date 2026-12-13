@@ -35,7 +35,14 @@ def main():
             cmd, _, _ = launcher["launch"](args, "0" * 40)
             raw = parser.parse_args(cmd[cmd.index("sglang.srt.ulacache.entry") + 1 :])
             assert raw.tp_size == raw.moe_dense_tp_size == 4
-            assert raw.context_length == args.input + args.output + 2
+            assert raw.context_length == args.input + args.output + (
+                6 if role == "prefill" else 2
+            )
+            if role == "receiver":
+                assert raw.disaggregation_decode_retraction_backup == "recompute"
+                assert raw.disaggregation_decode_allocation_policy == "early"
+            else:
+                assert raw.disaggregation_decode_retraction_backup is None
             assert (
                 raw.attn_dp_size
                 == raw.attn_cp_size

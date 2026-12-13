@@ -133,6 +133,25 @@ index 500a2d97cb78af64d38a7e943ad98e306a752822..6f81aadb784e7407b57b1cc521c5cbcb
 +    module = _jit_dsa_owner_store_module(key.dtype, loc.dtype, page_size, degree, page_map is not None)
 +    module.store(key.contiguous(), cache, loc.contiguous(), rank,
 +                 *((page_map,) if page_map is not None else ()))
+diff --git a/python/sglang/srt/arg_groups/fields/disagg.py b/python/sglang/srt/arg_groups/fields/disagg.py
+index 04b187d5ac90d712bef9e7d9c6d10d95c1111f3b..8dfe81e9a2fdd8cc11903d6a6f0eca272f630afe 100644
+--- a/python/sglang/srt/arg_groups/fields/disagg.py
++++ b/python/sglang/srt/arg_groups/fields/disagg.py
+@@ -96,11 +96,13 @@ class Disagg(msgspec.Struct):
+                 "Storage backend for KV preserved across PD decode retraction. "
+                 "'cpu_tensor' uses per-request CPU tensors. 'host_pool' uses "
+                 "a reserved HiCache pool and does not fall back on exhaustion. "
++                "'recompute' requires the target-only UlaCache TP4 Mooncake "
++                "receiver and replays the committed prefix on prefill. "
+                 "'none' keeps no backup: a retracted request is aborted with "
+                 "503 for the client to retry. "
+                 "If omitted, the backend is inferred from the decode KV pool."
+             ),
+-            choices=["cpu_tensor", "host_pool", "none"],
++            choices=["cpu_tensor", "host_pool", "none", "recompute"],
+         ),
+     ] = None
+     num_reserved_decode_tokens: A[
 diff --git a/python/sglang/srt/arg_groups/hisparse_hook.py b/python/sglang/srt/arg_groups/hisparse_hook.py
 index 38ddd24ca18cd8587145e7f0f402b775bdaf0f41..05d4b6ce6758e65664fbe5162ce6df8222516e0e 100644
 --- a/python/sglang/srt/arg_groups/hisparse_hook.py
@@ -299,10 +318,30 @@ index d31682c77366948f44168b57934c8414273f7f47..240bd62c695cd561912fd21c3282c6ef
      kv_data_ptrs: List[int]
      kv_data_lens: List[int]
 diff --git a/python/sglang/srt/disaggregation/decode.py b/python/sglang/srt/disaggregation/decode.py
-index d6621f79959f6fdf10d0f122633ce0284001fc06..65d5ff8aca299e2d7a8f8211897ad162b52e6a4f 100644
+index d6621f79959f6fdf10d0f122633ce0284001fc06..10e5622ee5c538c05701dd2571cbca1ce089401f 100644
 --- a/python/sglang/srt/disaggregation/decode.py
 +++ b/python/sglang/srt/disaggregation/decode.py
-@@ -738,6 +738,11 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+@@ -485,11 +485,18 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+     def _required_admission_tokens(
+         self, req: Req, allocated_tokens: int, prefix_len: int, retractable_tokens: int
+     ) -> int:
++        remaining = req.sampling_params.max_new_tokens
++        if getattr(req, "pd_rebootstrap_in_progress", False) and getattr(
++            self, "_owner_receive_window", None
++        ) is not None:
++            # Only the emitted IDs included in P's recomputed KV have been
++            # charged already. The popped boundary still needs one Decode row.
++            remaining = max(0, remaining - len(req.output_ids))
+         return max(
+             allocated_tokens + self.num_reserved_decode_tokens,
+             self._rebootstrap_prefill_len(req)
+             - prefix_len
+-            + min(req.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKEN)
++            + min(remaining, CLIP_MAX_NEW_TOKEN)
+             - retractable_tokens,
+         )
+ 
+@@ -738,6 +745,11 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
  
          kv_args.ib_device = get_disagg().disaggregation_ib_device
          kv_args.gpu_id = get_device().gpu_id
@@ -314,7 +353,19 @@ index d6621f79959f6fdf10d0f122633ce0284001fc06..65d5ff8aca299e2d7a8f8211897ad162
          kv_manager_class = get_kv_class(self.transfer_backend, KVClassType.MANAGER)
          kv_manager = kv_manager_class(
              kv_args,
-@@ -965,6 +970,19 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+@@ -800,7 +812,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+         if not is_retracted and not is_rebootstrap and is_unadmitted_reject(req):
+             self.scheduler.retire_unadmitted_request(req)
+             return
+-        if is_retracted and dsv4_needs_rebootstrap(self.token_to_kv_pool_allocator):
++        if is_retracted and (
++            get_disagg().disaggregation_decode_retraction_backup == "recompute"
++            or dsv4_needs_rebootstrap(self.token_to_kv_pool_allocator)
++        ):
+             if req.output_ids:
+                 req.pd_rebootstrap_forced_output_id = req.output_ids.pop()
+             req.pd_rebootstrap_in_progress = True
+@@ -965,6 +980,19 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                          f"Request {req.rid} requires too many SWA KV tokens for "
                          f"decode preallocation: {swa_required} > {swa_capacity}"
                      )
@@ -334,7 +385,7 @@ index d6621f79959f6fdf10d0f122633ce0284001fc06..65d5ff8aca299e2d7a8f8211897ad162
          if message is not None:
              logger.error(message)
              prepare_abort(req, message, status_code=HTTPStatus.BAD_REQUEST)
-@@ -1538,11 +1556,19 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+@@ -1538,12 +1566,41 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
              elif swa_allocatable_tokens is not None:
                  swa_required_for_admission = full_required_for_admission
  
@@ -342,19 +393,42 @@ index d6621f79959f6fdf10d0f122633ce0284001fc06..65d5ff8aca299e2d7a8f8211897ad162
 +            # *after* refreshing the Decode KV budget. Re-read live staging space
 +            # here for exactly the suffix sent by P, including a partial tail page.
 +            window = getattr(self, "_owner_receive_window", None)
++            if window is not None:
++                incoming = ceil_align(origin_input_len - total_prefix_len, window.page_size)
++                if incoming > window.record_capacity:
++                    # A prefix hit may make a large request fit. Once matched,
++                    # waiting for other leases cannot fix an oversized suffix.
++                    if prefix_match is not None and prefix_match.l1_prefix_len > 0:
++                        self.tree_cache.unlock(decode_req.req.lock)
++                        decode_req.req.lock = None
++                    prepare_abort(
++                        decode_req.req,
++                        f"PD transfer suffix exceeds receive window capacity: "
++                        f"{incoming} > {window.record_capacity} records",
++                        status_code=HTTPStatus.BAD_REQUEST,
++                    )
++                    # No destinations were published. Notify P without creating
++                    # a transport failure record for a request we never poll.
++                    decode_req.kv_receiver.ensure_abort_notified()
++                    decode_req.kv_receiver.clear()
++                    decode_req.kv_receiver = None
++                    self.scheduler.output_streamer.stream_output(
++                        [decode_req.req], decode_req.req.return_logprob
++                    )
++                    failed_reqs.append(decode_req)
++                    indices_to_remove.add(i)
++                    continue
              if not self._prealloc_reservation_fits(
                  full_required_for_admission,
                  swa_required_for_admission,
                  full_allocatable_tokens=full_allocatable_tokens,
                  swa_allocatable_tokens=swa_allocatable_tokens,
-+            ) or (
-+                window is not None
-+                and ceil_align(origin_input_len - total_prefix_len, window.page_size)
-+                > window.available_records
-             ):
+-            ):
++            ) or (window is not None and incoming > window.available_records):
                  if prefix_match is not None and prefix_match.l1_prefix_len > 0:
                      self.tree_cache.unlock(decode_req.req.lock)
-@@ -1573,6 +1599,18 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+                     decode_req.req.lock = None
+@@ -1573,6 +1630,18 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                      failed_reqs.append(decode_req)
                      indices_to_remove.add(i)
                      continue
@@ -2591,6 +2665,31 @@ index 792d63bb952da6aeae613ca44a256e50ca944763..27c84f396becb6bb1bc6f3bb3f4f4a17
      def free(self, free_index: torch.Tensor):
          if free_index.numel() == 0:
              return
+diff --git a/python/sglang/srt/mem_cache/common.py b/python/sglang/srt/mem_cache/common.py
+index a1d714b15d5b89c4cfc4593680d7c38ecd6876a0..88d15984514b04f690fa256577912d3a5fbe9bb8 100644
+--- a/python/sglang/srt/mem_cache/common.py
++++ b/python/sglang/srt/mem_cache/common.py
+@@ -317,7 +317,19 @@ def backup_kv_cache(
+     the caller aborts it."""
+     if backend == "none":
+         return False
+-    if dsv4_needs_rebootstrap(token_to_kv_pool_allocator):
++    if backend == "recompute":
++        pool = token_to_kv_pool_allocator.get_kvcache()
++        if getattr(pool, "_ulacache_recompute_on_retract", False) is not True:
++            raise ValueError("Missing TP4 owner recompute binding")
++        # The native rebootstrap request carries tokens, not embeddings or
++        # adapter weights. Never silently regenerate a different prefix.
++        if req.input_embeds is not None or req.lora_id is not None:
++            return False
++        # An explicitly undersized window cannot restore a grown prefix.
++        # Fail via the native retryable abort before popping the boundary.
++        if req.seqlen - 1 > pool.pd_receive_window.record_capacity:
++            return False
++    if backend == "recompute" or dsv4_needs_rebootstrap(token_to_kv_pool_allocator):
+         if req.multimodal_inputs is not None:
+             # The recompute payload carries token ids only; images would be lost.
+             return False
 diff --git a/python/sglang/srt/mem_cache/flowkv_adapter.py b/python/sglang/srt/mem_cache/flowkv_adapter.py
 new file mode 100644
 index 0000000000000000000000000000000000000000..9dee9f8a5ba9b629d9b22d53aa74cef182f040eb
@@ -4153,10 +4252,26 @@ index 76278abb53ef5639a591ee2be89946179edd7550..67d3cef30c1f5263a7fe1e753219e791
                  self.data_ptrs,
                  self.data_strides,
 diff --git a/python/sglang/srt/mem_cache/kv_cache_builder.py b/python/sglang/srt/mem_cache/kv_cache_builder.py
-index 488fa72667dd7990735c44840cf4750c9bc1b019..9e98032b6fe3c068ad9cf64668d31af8eb3737ad 100644
+index 488fa72667dd7990735c44840cf4750c9bc1b019..f13c6a77d12ca6c9373cf61cc8a106a242b6ea33 100644
 --- a/python/sglang/srt/mem_cache/kv_cache_builder.py
 +++ b/python/sglang/srt/mem_cache/kv_cache_builder.py
-@@ -332,14 +332,10 @@ def build_kv_cache(
+@@ -176,6 +176,15 @@ def resolve_decode_retraction_backup(*, tp_worker: BaseTpWorker) -> str:
+     fields = {}
+ 
+     backend = disagg.disaggregation_decode_retraction_backup
++    if backend == "recompute" and (
++        disagg.disaggregation_mode != "decode"
++        or getattr(
++            tp_worker.get_memory_pool()[1].get_kvcache(),
++            "_ulacache_recompute_on_retract",
++            False,
++        ) is not True
++    ):
++        raise ValueError("PD recompute requires the bound target-only TP4 owner receiver")
+     unified_hybrid_swa = memory.enable_unified_memory and tp_worker.is_hybrid_swa
+     if backend is None:
+         kv_cache = tp_worker.get_memory_pool()[1].get_kvcache()
+@@ -332,14 +341,10 @@ def build_kv_cache(
          disable=disable_radix_cache,
          req_to_token_pool=req_to_token_pool,
          token_to_kv_pool_allocator=token_to_kv_pool_allocator,
@@ -13003,10 +13118,10 @@ index 0000000000000000000000000000000000000000..0c4122d9464e47f98d75eb45c70862cb
 +    register('ulacache_native_linear_dsa_mtp', accepts)
 diff --git a/python/sglang/srt/ulacache/pd_owner_adapter.py b/python/sglang/srt/ulacache/pd_owner_adapter.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..2067bcec8cd904e3c074bbaf5f3d067a38cd5276
+index 0000000000000000000000000000000000000000..668406aabfa8972b3a7545e20e7c9b9c09aa96aa
 --- /dev/null
 +++ b/python/sglang/srt/ulacache/pd_owner_adapter.py
-@@ -0,0 +1,160 @@
+@@ -0,0 +1,164 @@
 +"""Explicit native TP owner-pool and Mooncake receive wiring before capture.
 +
 +This module supplies framework bindings only. Residency, Index ownership,
@@ -13100,6 +13215,8 @@ index 0000000000000000000000000000000000000000..2067bcec8cd904e3c074bbaf5f3d067a
 +                raise ValueError("Expected four striped owners and scaled656 records")
 +            bind_native_owner_receive_storage(pool, record_capacity=capacity,
 +                allocate_host_record_storage=FlowKVHostRecordPool)
++            if target_only:
++                pool._ulacache_recompute_on_retract = True
 +        return pool
 +
 +    configurator.KVCacheConfigurator._build_dsa_kv_pool = build
@@ -13113,6 +13230,8 @@ index 0000000000000000000000000000000000000000..2067bcec8cd904e3c074bbaf5f3d067a
 +            root.mkdir(parents=True, exist_ok=True)
 +            with (root / f"receive.rank{rank}.jsonl").open("a") as stream:
 +                stream.write(json.dumps(dict(room=request.req.bootstrap_room, rank=rank,
++                    retraction_count=request.req.retraction_count,
++                    rebootstrap=request.is_rebootstrap,
 +                    received_records=records, owners=4, draft=False,
 +                    source="mooncake_owner_window", published_before_commit=True)) + "\n")
 +            if on_publication is not None:
@@ -13169,10 +13288,10 @@ index 0000000000000000000000000000000000000000..2067bcec8cd904e3c074bbaf5f3d067a
 +    return _binding
 diff --git a/python/sglang/srt/ulacache/pd_owner_capability.py b/python/sglang/srt/ulacache/pd_owner_capability.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..2f935663eb5d65ac9dc0f39e9068fe122ea0e74d
+index 0000000000000000000000000000000000000000..c56f14482405b3d8768245e0810f5c0b62d18aeb
 --- /dev/null
 +++ b/python/sglang/srt/ulacache/pd_owner_capability.py
-@@ -0,0 +1,100 @@
+@@ -0,0 +1,102 @@
 +"""Validation predicates for an explicitly installed native TP owner receiver."""
 +
 +
@@ -13254,6 +13373,8 @@ index 0000000000000000000000000000000000000000..2f935663eb5d65ac9dc0f39e9068fe12
 +        "disaggregation_mode": "decode", "disaggregation_transfer_backend": "mooncake",
 +        "disaggregation_decode_enable_radix_cache": False, "disable_radix_cache": True,
 +        "disaggregation_decode_extra_slots": 0,
++        "disaggregation_decode_retraction_backup": "recompute",
++        "disaggregation_decode_allocation_policy": "early",
 +        "disaggregation_decode_host_receive_threshold": 1.0,
 +        "enable_pdmux": False, "disable_overlap_schedule": True,
 +        "enable_two_batch_overlap": False, "enable_hisparse": False,
@@ -13552,10 +13673,10 @@ index 0000000000000000000000000000000000000000..3ca5a68b7d6a5cdf65268fd2e2e19a4a
 +    return len(pages)
 diff --git a/python/sglang/srt/ulacache/pd_record_adapter.py b/python/sglang/srt/ulacache/pd_record_adapter.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..f871e98e2720de705ea7f979afda52b7c034242a
+index 0000000000000000000000000000000000000000..aa4c133056ccf0e378a54bcc80517ac66b451338
 --- /dev/null
 +++ b/python/sglang/srt/ulacache/pd_record_adapter.py
-@@ -0,0 +1,383 @@
+@@ -0,0 +1,386 @@
 +"""Native PD shared-Index bindings and bounded DPA CPU record reception.
 +
 +Attention, quantization, Mooncake transport and the native deferred-release
@@ -13582,6 +13703,7 @@ index 0000000000000000000000000000000000000000..f871e98e2720de705ea7f979afda52b7
 +    for flag in ("dp-size", "attn-cp-size", "dcp-size", "ep-size", "pp-size", "moe-dp-size"):
 +        parser.add_argument("--" + flag, type=int, default=1)
 +    parser.add_argument("--moe-dense-tp-size", type=int)
++    parser.add_argument("--disaggregation-decode-retraction-backup")
 +    options, rest = parser.parse_known_args(arguments)
 +    if options.disaggregation_mode == "null":
 +        return
@@ -13593,6 +13715,8 @@ index 0000000000000000000000000000000000000000..f871e98e2720de705ea7f979afda52b7
 +        return
 +    if options.tp_size == 4:
 +        receiver = options.disaggregation_mode == "decode"
++        if receiver and options.disaggregation_decode_retraction_backup != "recompute":
++            raise NotImplementedError("TP4 owner PD requires explicit prefill recompute on retract")
 +        if (options.attn_dp_size != 1 or options.dp_size != 1 or options.attn_cp_size != 1
 +                or options.dcp_size != 1 or options.ep_size != 1 or options.pp_size != 1
 +                or options.moe_dp_size != 1 or options.moe_dense_tp_size not in (None, 4)

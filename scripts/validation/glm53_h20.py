@@ -196,8 +196,51 @@ def compare(reference, candidate, *, atol, rtol, graph=True, prefill=None):
     )
 
 
-def evidence(path, *, pd):
+def pd_publications(path, *, require_recompute=False):
+    """The native transport reuses a successful room after a retraction."""
     rooms = {}
+    for rank in range(4):
+        attempts = {}
+        for line in (
+            (path / "pd" / f"receive.rank{rank}.jsonl").read_text().splitlines()
+        ):
+            item = json.loads(line)
+            room = item["room"]
+            attempt = item.get("retraction_count", 0)
+            records = item["received_records"]
+            last, previous = attempts.get(room, (-1, 0))
+            if (
+                type(room) is not int
+                or room <= 0
+                or item["rank"] != rank
+                or item["owners"] != 4
+                or item["draft"]
+                or not item["published_before_commit"]
+                or item["source"] != "mooncake_owner_window"
+                or type(attempt) is not int
+                or attempt != last + 1
+                or item.get("rebootstrap", False) is not (attempt > 0)
+                or records <= 0
+                or records < previous
+            ):
+                raise ValueError("Unexpected PD publication or retraction order")
+            attempts[room] = attempt, records
+            key = str(room) if not attempt else f"{room}/recompute/{attempt}"
+            rooms.setdefault(key, {})[rank] = records
+    if not rooms or any(
+        len(r) != 4 or len(set(r.values())) != 1 for r in rooms.values()
+    ):
+        raise ValueError(
+            "Expected matching completed Mooncake rooms on all four Decode ranks"
+        )
+    if require_recompute and not any("/recompute/" in key for key in rooms):
+        raise ValueError("No four-rank recompute publication observed")
+    return rooms
+
+
+def evidence(path, *, pd, require_recompute=False):
+    if require_recompute and not pd:
+        raise ValueError("--require-recompute requires --pd")
     ranks = []
     for rank in range(4):
         audit = path / "audit"
@@ -231,34 +274,9 @@ def evidence(path, *, pd):
                 model_bytes=target["model_storage_bytes"],
             )
         )
-        if pd:
-            for line in (
-                (path / "pd" / f"receive.rank{rank}.jsonl").read_text().splitlines()
-            ):
-                item = json.loads(line)
-                room = rooms.setdefault(item["room"], {})
-                if (
-                    item["rank"] != rank
-                    or rank in room
-                    or item["owners"] != 4
-                    or item["draft"]
-                    or not item["published_before_commit"]
-                    or item["source"] != "mooncake_owner_window"
-                ):
-                    raise ValueError("Unexpected PD publication")
-                room[rank] = item["received_records"]
     if len({r["worker"]["revision"] for r in ranks}) != 1:
         raise ValueError("Workers disagree about checkpoint revision")
-    if pd and (
-        not rooms
-        or any(
-            len(r) != 4 or len(set(r.values())) != 1 or r[0] <= 0
-            for r in rooms.values()
-        )
-    ):
-        raise ValueError(
-            "Expected matching completed Mooncake rooms on all four Decode ranks"
-        )
+    rooms = pd_publications(path, require_recompute=require_recompute) if pd else {}
     return dict(ranks=ranks, published_rooms=rooms)
 
 
@@ -289,6 +307,7 @@ def main():
     audit = actions.add_parser("evidence")
     audit.add_argument("path", type=Path)
     audit.add_argument("--pd", action="store_true")
+    audit.add_argument("--require-recompute", action="store_true")
     args = parser.parse_args()
     if args.action == "dataset":
         for row in dataset(args.input, args.count, args.stagger):
@@ -317,7 +336,9 @@ def main():
             prefill=args.prefill,
         )
     else:
-        report = evidence(args.path, pd=args.pd)
+        report = evidence(
+            args.path, pd=args.pd, require_recompute=args.require_recompute
+        )
     print(json.dumps(report))
 
 

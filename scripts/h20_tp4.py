@@ -269,10 +269,12 @@ def launch(args, revision, *, context_limit=None):
         return cmd, env, None
     # v0.5.22 reserves one token in TpModelWorker.get_worker_info and one
     # more in Scheduler.init_req_max_new_tokens. Keep client lengths exact.
-    context = args.input + args.output + 2
+    # P must also accept a late rebootstrap. The replay prefix ends one
+    # token before input + output and must be strictly below context - 6.
+    context = args.input + args.output + (6 if role == "prefill" else 2)
     if context_limit is not None and context > context_limit:
         raise ValueError(
-            f"Required context length {context} (input + output + 2) exceeds "
+            f"Required {role} context length {context} exceeds "
             f"the checkpoint context limit {context_limit}"
         )
     gpus = (args.gpus or ("4,5,6,7" if role == "receiver" else "0,1,2,3")).split(",")
@@ -406,16 +408,22 @@ def launch(args, revision, *, context_limit=None):
             # Staging is addressed in transport pages, independently of the
             # four-owner allocation superpage and the Decode output budget.
             prompt_records = (args.input + 63) // 64 * 64
+            replay_records = (args.input + args.output - 1 + 63) // 64 * 64
             records = (
                 args.receive_records
                 if args.receive_records is not None
-                else prompt_records * args.requests
+                else max(prompt_records * args.requests, replay_records)
             )
             if records % 64 or records < prompt_records:
                 raise ValueError(
                     "Receive window must be page64 aligned and fit one complete prompt"
                 )
-            cmd += ["--disaggregation-decode-extra-slots", "0"]
+            cmd += [
+                "--disaggregation-decode-extra-slots",
+                "0",
+                "--disaggregation-decode-retraction-backup",
+                "recompute",
+            ]
             env.update(
                 ULACACHE_PD_RECEIVE_RECORDS=str(records),
                 ULACACHE_PD_AUDIT_DIR=str(log / "pd"),

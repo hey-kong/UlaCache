@@ -46,11 +46,17 @@ def srt(monkeypatch):
     return Path(package.__path__[0]) / "srt"
 
 
-def functions(path, *names, **namespace):
+def functions(path, *names, scope=None, **namespace):
     """Execute the actual small methods without initializing CUDA or the model."""
     tree = ast.parse(path.read_text())
+    if scope and scope != "module":
+        tree = next(
+            n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == scope
+        )
     selected = [
-        n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name in names
+        n
+        for n in (tree.body if scope else ast.walk(tree))
+        if isinstance(n, ast.FunctionDef) and n.name in names
     ]
     assert len(selected) == len(names)
     exec(
@@ -329,7 +335,7 @@ def test_launch(role):
             ("--tp-size", "4"),
             ("--attn-dp-size", "1"),
             ("--page-size", "64"),
-            ("--context-length", "4610"),
+            ("--context-length", "4614" if role == "prefill" else "4610"),
             ("--cuda-graph-backend-decode", "full"),
         ]:
             assert cmd[cmd.index(key) + 1] == expected
@@ -396,6 +402,17 @@ def test_pinned_output_budget(srt, prompt, output):
         scheduler, NS(origin_input_ids=range(prompt), sampling_params=sampling)
     )
     assert sampling.max_new_tokens == output
+    args.role = "prefill"
+    prefill, _, _ = LAUNCH["launch"](args, REV)
+    p_context = int(prefill[prefill.index("--context-length") + 1])
+    replay = NS(origin_input_ids=range(prompt + output - 1))
+    validate = functions(
+        srt / "managers/utils.py", "validate_input_length"
+    ).validate_input_length
+    assert validate(replay, info[5], False) is not None
+    assert validate(replay, p_context - 6, False) is None
+    with pytest.raises(ValueError, match="context"):
+        LAUNCH["launch"](args, REV, context_limit=p_context - 1)
 
 
 def test_context_limit_and_receive_page_geometry():
@@ -404,7 +421,9 @@ def test_context_limit_and_receive_page_geometry():
     )
     cmd, env, _ = LAUNCH["launch"](args, REV, context_limit=4227)
     assert cmd[cmd.index("--context-length") + 1] == "4227"
-    assert env["ULACACHE_PD_RECEIVE_RECORDS"] == "4160"
+    assert env["ULACACHE_PD_RECEIVE_RECORDS"] == "4224"
+    args.receive_records = 4160
+    assert LAUNCH["launch"](args, REV)[1]["ULACACHE_PD_RECEIVE_RECORDS"] == "4160"
     with pytest.raises(ValueError, match="context"):
         LAUNCH["launch"](args, REV, context_limit=4226)
     for records in (4096, 4161):
@@ -545,6 +564,7 @@ def test_target_pd_launch_and_capability(srt, monkeypatch):
         ["--speculative-algorithm", "EAGLE"],
         ["--disaggregation-transfer-backend", "nixl"],
         ["--disaggregation-mode", "prefill"],
+        ["--disaggregation-decode-retraction-backup", "cpu_tensor"],
     ):
         with pytest.raises(NotImplementedError):
             pd_record_adapter.configure_native_launch(cfg, cmd + extra, {})
@@ -569,6 +589,8 @@ def test_target_pd_launch_and_capability(srt, monkeypatch):
         disaggregation_decode_enable_radix_cache=False,
         disable_radix_cache=True,
         disaggregation_decode_extra_slots=0,
+        disaggregation_decode_retraction_backup="recompute",
+        disaggregation_decode_allocation_policy="early",
         disaggregation_decode_host_receive_threshold=1.0,
         enable_pdmux=False,
         disable_overlap_schedule=True,
@@ -606,6 +628,10 @@ def test_target_pd_launch_and_capability(srt, monkeypatch):
         dict(ep_size=4),
         dict(attn_dp_size=4),
         dict(disaggregation_mode="prefill"),
+        dict(disaggregation_decode_retraction_backup=None),
+        dict(disaggregation_decode_retraction_backup="host_pool"),
+        dict(disaggregation_decode_retraction_backup="none"),
+        dict(disaggregation_decode_allocation_policy="prefill_complete"),
         dict(speculative_algorithm="EAGLE"),
         dict(speculative_draft_model_path="draft"),
         dict(page_size=256),
@@ -696,6 +722,11 @@ def owner_queue(srt, request):
             pass
 
     disagg = NS(
+        disaggregation_mode="decode",
+        disaggregation_decode_retraction_backup=(
+            "recompute" if degree == 4 else "cpu_tensor"
+        ),
+        disaggregation_decode_allocation_policy="early",
         disaggregation_decode_host_receive_threshold=1.0,
         disaggregation_decode_enable_radix_cache=degree == 8,
     )
@@ -707,6 +738,10 @@ def owner_queue(srt, request):
         torch=torch,
     )
     methods = (
+        "add",
+        "_init_receiver",
+        "_submit_prefill_recompute",
+        "_send_kv_metadata",
         "pop_preallocated",
         "_allocatable_token_budgets",
         "_required_admission_tokens",
@@ -724,6 +759,9 @@ def owner_queue(srt, request):
     native = functions(
         srt / "disaggregation/decode.py",
         *methods,
+        scope="DecodePreallocQueue",
+        _is_fake_transfer=lambda _: False,
+        KVTransferDestination=NS(HOST="host"),
         torch=torch,
         _is_npu=False,
         get_disagg=lambda: disagg,
@@ -749,13 +787,17 @@ def owner_queue(srt, request):
         def __init__(self, requests, allocator, draft):
             self.token_to_kv_pool_allocator = allocator
             self.token_to_kv_pool = pool
+            self.disagg = disagg
             self.kv_manager = NS(
                 kv_args=NS(state_types=["DSA"], page_size=64),
                 attn_tp_rank=2,
                 attn_tp_size=degree,
                 enable_deferred_decode_kv_release=True,
             )
-            self.transfer_queue = NS(enable_deferred_kv_release=True, queue=[])
+            self.transfer_queue = NS(
+                enable_deferred_kv_release=True, queue=[], enable_staging=False
+            )
+            self._num_published_destinations = 0
             self.pp_size = 1
             self.queue = []
             self.retracted_queue = []
@@ -775,7 +817,9 @@ def owner_queue(srt, request):
             self._uses_swa_tail_prealloc = self._uses_swa_reservation = lambda: False
             self._hicache_pending_restore_tokens = lambda: 0
             self._radix_full_evictable = lambda: 0
-            self.req_to_metadata_buffer_idx_allocator = NS(available_size=lambda: 2)
+            self.req_to_metadata_buffer_idx_allocator = NS(
+                available_size=lambda: 2, alloc=lambda: 1
+            )
             self.req_to_token_pool = NS(
                 available_size=lambda: 2,
                 req_to_token=torch.arange(512, 512 + 2 * 4608, dtype=torch.int32).view(
@@ -792,6 +836,8 @@ def owner_queue(srt, request):
 
         def _send_kv_metadata(self, request, rows, page, states, **kwargs):
             assert page == 64
+            if getattr(request, "is_rebootstrap", False):
+                return super()._send_kv_metadata(request, rows, page, states, **kwargs)
             assert (
                 self._transfer_page_indices(request, rows, page).tolist()
                 == states[0][kwargs.get("decode_prefix_len", 0) // page :].tolist()
@@ -800,7 +846,12 @@ def owner_queue(srt, request):
 
     class Transfer:
         def _commit_transfer_to_req(self, request):
-            pass
+            native_commit = functions(
+                srt / "disaggregation/decode.py",
+                "_commit_transfer_to_req",
+                _is_fake_transfer=lambda _: False,
+            )
+            return native_commit._commit_transfer_to_req(self, request)
 
         def _defer_release(self, request):
             self._deferred_releases = [(request, 0, 60, 1, 4)]
@@ -957,6 +1008,305 @@ def test_pd_tp8_only_charges_uncached_pages_and_unlocks_on_wait(owner_queue):
     assert b.req.lock is None
     assert window.publish(1) == 512
     assert queue.pop_preallocated() == ([b], [])
+
+
+@pytest.mark.parametrize("owner_queue", [(8, 512)], indirect=True)
+@pytest.mark.parametrize("hit", [0, 3072])
+def test_pd_tp8_rejects_impossible_suffix_and_admits_next(owner_queue, hit):
+    from unittest.mock import Mock
+
+    queue, _, abort = owner_queue
+    big, small = pending_prompt(1), pending_prompt(2, 256)
+    receiver = big.kv_receiver = Mock()
+    big.req.kv.holds_mamba = False
+    queue.queue = [big, small]
+    queue.pending_reqs = [big]
+
+    def match(req):
+        n = hit if req is big.req else 0
+        req.lock = req.rid if n else None
+        return NS(
+            prefix_indices=range(n),
+            l1_prefix_len=n,
+            decode_prefix_len=n,
+            restore_token_count=0,
+        )
+
+    queue._match_prefix_and_lock = match
+    assert queue.pop_preallocated() == ([small], [big])
+    assert not queue.pending_reqs and not queue.queue
+    assert queue.allocations == [2] and big.req.lock is None
+    assert queue.tree_cache.unlock.call_count == int(hit > 0)
+    assert abort.call_args.kwargs["status_code"] == 400
+    queue.scheduler.output_streamer.stream_output.assert_called_once_with(
+        [big.req], False
+    )
+    receiver.ensure_abort_notified.assert_called_once_with()
+    receiver.abort.assert_not_called()
+    receiver.clear.assert_called_once_with()
+    assert queue.token_to_kv_pool.pd_receive_window.available_records == 256
+    assert queue.pop_preallocated() == ([], [])
+
+
+def test_tp4_recompute_requires_bound_receiver(srt, owner_queue):
+    from unittest.mock import Mock
+
+    queue, _, _ = owner_queue
+    pool = queue.token_to_kv_pool
+    worker = NS(
+        get_memory_pool=lambda: (None, queue.token_to_kv_pool_allocator),
+        is_hybrid_swa=False,
+    )
+    resolver = functions(
+        srt / "mem_cache/kv_cache_builder.py",
+        "resolve_decode_retraction_backup",
+        get_disagg=lambda: queue.disagg,
+        get_context=Mock(),
+        get_memory=lambda: NS(enable_unified_memory=False, hicache_ratio=2),
+    ).resolve_decode_retraction_backup
+    with pytest.raises(ValueError, match="bound"):
+        resolver(tp_worker=worker)
+    pool._ulacache_recompute_on_retract = True
+    assert resolver(tp_worker=worker) == "recompute"
+    queue.disagg.disaggregation_mode = "prefill"
+    with pytest.raises(ValueError, match="bound"):
+        resolver(tp_worker=worker)
+
+
+@pytest.mark.parametrize("owner_queue", [(4, 4224)], indirect=True)
+@pytest.mark.parametrize("emitted", [1, 65, 127])
+def test_tp4_retract_recomputes_prefix_and_replays_boundary(srt, owner_queue, emitted):
+    """Execute release, add, admission, send, leader dispatch and commit on CPU."""
+    from unittest.mock import Mock
+
+    queue, Transfer, _ = owner_queue
+    pool = queue.token_to_kv_pool
+    pool._ulacache_recompute_on_retract = True
+    pool.device = "cpu"
+    allocator = queue.token_to_kv_pool_allocator
+    window = pool.pd_receive_window
+    req = pending_prompt(1).req
+    generated = list(range(100, 100 + emitted))
+    req.output_ids = generated.copy()
+    req.seqlen = 4096 + emitted
+    req.time_stats = Mock()
+    req.kv.holds_kv = False
+    req.retraction_count = 0
+    req.input_embeds = req.lora_id = req.multimodal_inputs = None
+    req.return_sampling_mask = req.return_logprob = True
+    req.pd_rebootstrap_forced_output_id = None
+    req.offload_kv_cache = functions(
+        srt / "mem_cache/flowkv_owner_index.py", "cpu_copy"
+    ).cpu_copy
+    req.sampling_params = Mock(max_new_tokens=128)
+    req.bootstrap_host, req.bootstrap_port, req.disagg_prefill_dp_rank = (
+        "127.0.0.1",
+        8998,
+        0,
+    )
+    req.priority = req.extra_key = req.cache_salt = req.routing_key = None
+    batch_path = srt / "managers/schedule_batch.py"
+    native_req = functions(batch_path, "reset_for_retract", "build_rebootstrap_payload")
+    req.reset_for_retract = lambda: native_req.reset_for_retract(req)
+    req.build_rebootstrap_payload = lambda: native_req.build_rebootstrap_payload(req)
+    events = []
+    device = NS(synchronize=lambda _: events.append("sync"))
+    backup = functions(
+        srt / "mem_cache/common.py",
+        "backup_kv_cache",
+        torch=NS(get_device_module=lambda _: device),
+        dsv4_needs_rebootstrap=lambda _: False,
+    ).backup_kv_cache
+    release = functions(
+        batch_path,
+        "release_req",
+        scope="module",
+        get_disagg=lambda: queue.disagg,
+        backup_kv_cache=backup,
+        release_kv_cache=lambda *a, **kw: events.append("release"),
+        envs=NS(SGLANG_RETRACT_DECODE_STEPS=NS(get=lambda: 1)),
+        evict_from_tree_cache=Mock(),
+    ).release_req
+    assert release(
+        req=req,
+        remaing_req_count=1,
+        req_to_token_pool=queue.req_to_token_pool,
+        token_to_kv_pool_allocator=allocator,
+        tree_cache=queue.tree_cache,
+        hisparse_coordinator=None,
+    )
+    assert events == ["sync", "release"] and req.retraction_count == 1
+    receiver = Mock()
+
+    def create(req, is_rebootstrap):
+        entry = NS(
+            req=req,
+            kv_receiver=receiver,
+            is_rebootstrap=is_rebootstrap,
+            waiting_for_input=True,
+        )
+        queue.queue.append(entry)
+        return entry
+
+    queue._create_receiver_and_enqueue = create
+    queue._resolve_prefill_dp_rank = lambda _: 0
+    queue.add(req, is_retracted=True)
+    receiver.init.assert_called_once_with(0)
+    assert not queue.retracted_queue and queue.queue[0].is_rebootstrap
+    assert req.output_ids == generated[:-1]
+    assert req.pd_rebootstrap_forced_output_id == generated[-1]
+    assert queue._required_admission_tokens(req, 4096, 0, 0) == 4224
+    assert queue._required_admission_tokens(req, 4352, 0, 0) == 4352 + 16
+
+    # Use the upstream leader election. Only rank 0 may submit /generate.
+    submit = functions(
+        srt / "disaggregation/common/conn.py", "submit_prefill_recompute"
+    ).submit_prefill_recompute
+    executor = Mock()
+
+    def dispatch(receiver, payload):
+        assert receiver.send_metadata.called
+        for rank in range(4):
+            mgr = NS(
+                attn_tp_rank=rank,
+                attn_cp_rank=0,
+                pp_rank=0,
+                _resolve_rebootstrap_prefill_url=lambda _: "http://localhost:31000",
+                _ensure_prefill_recompute_executor=lambda: executor,
+                _run_prefill_recompute=Mock(),
+            )
+            submit(mgr, receiver, payload)
+
+    queue.kv_manager.submit_prefill_recompute = dispatch
+    (entry,), failed = queue.pop_preallocated()
+    assert not failed
+    executor.submit.assert_called_once()
+    payload = executor.submit.call_args.args[-1]
+    assert payload["input_ids"] == list(range(4096)) + generated[:-1]
+    assert payload["sampling_params"]["max_new_tokens"] == 1
+    assert payload["bootstrap_room"] == 1
+    pages, _, states = receiver.send_metadata.call_args.args
+    assert len(pages) == (4096 + emitted - 1 + 63) // 64
+    assert pages.tolist() == states[0].tolist()
+    assert window.available_records == 4224 - 64 * len(pages)
+
+    # The prefill handoff (999) must not replace or re-score an emitted token.
+    transfer = Transfer()
+    transfer.scheduler = NS(
+        disagg_decode_prealloc_queue=queue, kv_checksum_computer=None
+    )
+    transfer.spec_algorithm = NS(is_none=lambda: True)
+    transfer._commit_hicache_local_restore_to_req = Mock()
+    buf = (
+        torch.tensor([999]),
+        torch.zeros(7, dtype=torch.int64),
+        *([None] * 11),
+        torch.tensor([1]),
+    )
+    transfer.metadata_buffers = NS(get_buf=lambda _: buf)
+    transfer._commit_transfer_to_req(entry)
+    assert req.output_ids == generated and req.pd_rebootstrap_forced_output_id is None
+    assert window.available_records == 4224
+    receiver.clear.assert_called_once_with()
+
+    # Also exercise the native non-speculative handoff to the next Decode step.
+    prebuilt = functions(
+        srt / "disaggregation/decode_schedule_batch_mixin.py",
+        "prepare_for_prebuilt",
+        "process_prebuilt",
+        torch=torch,
+        ForwardMode=NS(PREBUILT=1),
+        SamplingBatchInfo=Mock(),
+        is_pin_memory_available=lambda _: False,
+        checkpoint_kv_cache=Mock(),
+        RelayPayload=NS,
+    )
+    req.extend_len = len(payload["input_ids"])
+    req.grammar = None
+    batch = NS(
+        reqs=[req],
+        req_to_token_pool=queue.req_to_token_pool,
+        device="cpu",
+        return_logprob=False,
+        model_config=NS(vocab_size=1000),
+        tree_cache=queue.tree_cache,
+        spec_algorithm=NS(build_disagg_draft_input=lambda *_: None),
+    )
+    future_map = Mock()
+    prebuilt.prepare_for_prebuilt(batch)
+    prebuilt.process_prebuilt(batch, future_map)
+    assert batch.seq_lens.tolist() == [4096 + emitted - 1]
+    assert not req.pd_rebootstrap_in_progress and not req.is_retracted
+    future_map.stash.assert_called_once()
+    assert future_map.stash.call_args.args[1].bonus_tokens.tolist() == generated[-1:]
+
+
+@pytest.mark.parametrize("owner_queue", [(4, 4096)], indirect=True)
+def test_tp4_recompute_refuses_unsafe_or_oversized_restore(srt, owner_queue):
+    queue, _, _ = owner_queue
+    pool = queue.token_to_kv_pool
+    pool._ulacache_recompute_on_retract = True
+    backup = functions(srt / "mem_cache/common.py", "backup_kv_cache").backup_kv_cache
+    for change in (
+        dict(input_embeds=[1]),
+        dict(lora_id="adapter"),
+        dict(multimodal_inputs=[1]),
+        dict(seqlen=4098),
+    ):
+        req = NS(
+            **dict(
+                dict(
+                    input_embeds=None, lora_id=None, multimodal_inputs=None, seqlen=4097
+                ),
+                **change,
+            )
+        )
+        assert not backup(
+            req, None, None, queue.token_to_kv_pool_allocator, "recompute"
+        )
+
+
+def test_pd_evidence_requires_matching_attempts_on_all_ranks(tmp_path):
+    check = runpy.run_path(str(SCRIPTS / "validation/glm53_h20.py"))["pd_publications"]
+    (tmp_path / "pd").mkdir()
+
+    def write(rank, attempts):
+        events = [
+            json.dumps(
+                dict(
+                    room=11,
+                    rank=rank,
+                    owners=4,
+                    draft=False,
+                    published_before_commit=True,
+                    source="mooncake_owner_window",
+                    retraction_count=n,
+                    rebootstrap=n > 0,
+                    received_records=count,
+                )
+            )
+            for n, count in attempts
+        ]
+        (tmp_path / "pd" / f"receive.rank{rank}.jsonl").write_text("\n".join(events))
+
+    history = [(0, 4096), (1, 4096), (2, 4161)]
+    for rank in range(4):
+        write(rank, history[:1])
+    with pytest.raises(ValueError, match="No four-rank"):
+        check(tmp_path, require_recompute=True)
+    for rank in range(4):
+        write(rank, history)
+    assert len(check(tmp_path, require_recompute=True)) == 3
+    for invalid in (
+        history[:2],
+        history[1:],
+        history + history[-1:],
+        history[:2] + [(2, 4162)],
+        history[:2] + [(2, 4095)],
+    ):
+        write(2, invalid)
+        with pytest.raises(ValueError):
+            check(tmp_path, require_recompute=True)
 
 
 def test_pd_state_compaction_preserves_global_layer_ids(srt):
