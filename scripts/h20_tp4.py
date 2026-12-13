@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import sys
+from types import SimpleNamespace
 
 SCRIPTS = Path(__file__).resolve().parent
 PROFILE = SCRIPTS / "configs/models/glm-5.3-w4a8-h20-tp4.json"
@@ -203,7 +204,7 @@ def parse(argv=None):
     return args
 
 
-def launch(args, revision):
+def launch(args, revision, *, context_limit=None):
     role = args.role
     run = args.run.resolve()
     log = run / role
@@ -266,6 +267,14 @@ def launch(args, revision):
                 str(args.output),
             ]
         return cmd, env, None
+    # v0.5.22 reserves one token in TpModelWorker.get_worker_info and one
+    # more in Scheduler.init_req_max_new_tokens. Keep client lengths exact.
+    context = args.input + args.output + 2
+    if context_limit is not None and context > context_limit:
+        raise ValueError(
+            f"Required context length {context} (input + output + 2) exceeds "
+            f"the checkpoint context limit {context_limit}"
+        )
     gpus = (args.gpus or ("4,5,6,7" if role == "receiver" else "0,1,2,3")).split(",")
     if (
         len(set(gpus)) != 4
@@ -358,7 +367,7 @@ def launch(args, revision):
         "--cuda-graph-backend-prefill",
         "disabled",
         "--context-length",
-        str(args.input + args.output),
+        str(context),
         "--random-seed",
         "0",
         "--chunked-prefill-size",
@@ -394,14 +403,17 @@ def launch(args, revision):
         if args.ib:
             cmd += ["--disaggregation-ib-device", args.ib]
         if role == "receiver":
+            # Staging is addressed in transport pages, independently of the
+            # four-owner allocation superpage and the Decode output budget.
+            prompt_records = (args.input + 63) // 64 * 64
             records = (
                 args.receive_records
                 if args.receive_records is not None
-                else ((args.input + 255) // 256 * 256 * args.requests)
+                else prompt_records * args.requests
             )
-            if records % 256 or records < (args.input + 255) // 256 * 256:
+            if records % 64 or records < prompt_records:
                 raise ValueError(
-                    "Receive window must admit one complete prompt in TP4 superpages"
+                    "Receive window must be page64 aligned and fit one complete prompt"
                 )
             cmd += ["--disaggregation-decode-extra-slots", "0"]
             env.update(
@@ -418,11 +430,18 @@ def main():
         metadata = checkpoint(args.model, args.revision)
         if metadata["topk"] > 4096:
             raise ValueError("TopK exceeds the configured owner prefill window")
+        if not args.role.endswith("-client"):
+            from sglang.srt.utils.hf_transformers import get_context_length
+
+            config = json.loads((args.model / "config.json").read_text())
+            metadata["context_limit"] = get_context_length(SimpleNamespace(**config))
     if args.role == "inspect":
         print(json.dumps(metadata, indent=2))
         return
     cmd, env, profile = launch(
-        args, metadata.get("revision", args.revision or "<MODEL_REVISION>")
+        args,
+        metadata.get("revision", args.revision or "<MODEL_REVISION>"),
+        context_limit=metadata.get("context_limit"),
     )
     plan = dict(command=cmd, environment=env, profile=profile, checkpoint=metadata)
     if args.dry_run:

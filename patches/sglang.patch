@@ -299,7 +299,7 @@ index d31682c77366948f44168b57934c8414273f7f47..240bd62c695cd561912fd21c3282c6ef
      kv_data_ptrs: List[int]
      kv_data_lens: List[int]
 diff --git a/python/sglang/srt/disaggregation/decode.py b/python/sglang/srt/disaggregation/decode.py
-index d6621f79959f6fdf10d0f122633ce0284001fc06..ad77aeceecc70c301fdbd4f27e2532c88432d7f0 100644
+index d6621f79959f6fdf10d0f122633ce0284001fc06..65d5ff8aca299e2d7a8f8211897ad162b52e6a4f 100644
 --- a/python/sglang/srt/disaggregation/decode.py
 +++ b/python/sglang/srt/disaggregation/decode.py
 @@ -738,6 +738,11 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
@@ -314,7 +314,47 @@ index d6621f79959f6fdf10d0f122633ce0284001fc06..ad77aeceecc70c301fdbd4f27e2532c8
          kv_manager_class = get_kv_class(self.transfer_backend, KVClassType.MANAGER)
          kv_manager = kv_manager_class(
              kv_args,
-@@ -1573,6 +1578,18 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+@@ -965,6 +970,19 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+                         f"Request {req.rid} requires too many SWA KV tokens for "
+                         f"decode preallocation: {swa_required} > {swa_capacity}"
+                     )
++        window = getattr(self, "_owner_receive_window", None)
++        if window is not None and message is None and (
++            not get_disagg().disaggregation_decode_enable_radix_cache
++            or getattr(req, "pd_rebootstrap_in_progress", False)
++        ):
++            # Without a reusable prefix, even an empty window must fit the
++            # complete transfer. Reject impossible requests before handshake.
++            required = ceil_align(self._rebootstrap_prefill_len(req), window.page_size)
++            if required > window.record_capacity:
++                message = (
++                    f"Request {req.rid} exceeds PD receive window capacity: "
++                    f"{required} > {window.record_capacity} records"
++                )
+         if message is not None:
+             logger.error(message)
+             prepare_abort(req, message, status_code=HTTPStatus.BAD_REQUEST)
+@@ -1538,11 +1556,19 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+             elif swa_allocatable_tokens is not None:
+                 swa_required_for_admission = full_required_for_admission
+ 
++            # The previous iteration reserves transfer pages in _send_kv_metadata,
++            # *after* refreshing the Decode KV budget. Re-read live staging space
++            # here for exactly the suffix sent by P, including a partial tail page.
++            window = getattr(self, "_owner_receive_window", None)
+             if not self._prealloc_reservation_fits(
+                 full_required_for_admission,
+                 swa_required_for_admission,
+                 full_allocatable_tokens=full_allocatable_tokens,
+                 swa_allocatable_tokens=swa_allocatable_tokens,
++            ) or (
++                window is not None
++                and ceil_align(origin_input_len - total_prefix_len, window.page_size)
++                > window.available_records
+             ):
+                 if prefix_match is not None and prefix_match.l1_prefix_len > 0:
+                     self.tree_cache.unlock(decode_req.req.lock)
+@@ -1573,6 +1599,18 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                      failed_reqs.append(decode_req)
                      indices_to_remove.add(i)
                      continue
@@ -13235,10 +13275,10 @@ index 0000000000000000000000000000000000000000..2f935663eb5d65ac9dc0f39e9068fe12
 +            and getattr(hf, "index_kpool", 1) == 1)
 diff --git a/python/sglang/srt/ulacache/pd_owner_queue_bindings.py b/python/sglang/srt/ulacache/pd_owner_queue_bindings.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..8a5ff069b8a60183d3b70b01b5eda81017fdc6a3
+index 0000000000000000000000000000000000000000..d7d6192c3e900e2bb7d63bcce3f05ef4a80dccee
 --- /dev/null
 +++ b/python/sglang/srt/ulacache/pd_owner_queue_bindings.py
-@@ -0,0 +1,142 @@
+@@ -0,0 +1,139 @@
 +"""Explicit native PD queue hooks for an already-bound owner receive pool.
 +
 +This module does not select pools, size memory, enable a CLI capability or
@@ -13257,7 +13297,6 @@ index 0000000000000000000000000000000000000000..8a5ff069b8a60183d3b70b01b5eda810
 +    if getattr(prealloc_class, '_ulacache_owner_receive_bound', False):
 +        raise ValueError('Owner receive queues are bound once per process')
 +    initialize = prealloc_class.__init__
-+    token_budget = prealloc_class._allocatable_token_budgets
 +    send_metadata = prealloc_class._send_kv_metadata
 +    commit_transfer = transfer_class._commit_transfer_to_req
 +    defer_release = transfer_class._defer_release
@@ -13285,11 +13324,10 @@ index 0000000000000000000000000000000000000000..8a5ff069b8a60183d3b70b01b5eda810
 +                or self.kv_manager.kv_args.page_size != 64
 +                or self.kv_manager.kv_args.state_types != [dsa_state_type]):
 +            raise RuntimeError("TP4 requires matching Mooncake ranks, page64 DSA and remote retirement")
++        # Only owner queues stage the incoming suffix in this window. Leave
++        # Decode's logical token budgets (including local restores) untouched.
++        self._owner_receive_window = pool.pd_receive_window
 +        return result
-+
-+    def allocatable_tokens(self, *args, **kwargs):
-+        result = token_budget(self, *args, **kwargs)
-+        return min(result, self.token_to_kv_pool.pd_receive_window.available_records)
 +
 +    def metadata(self, request, kv_indices, page_size, state_indices=None, **kwargs):
 +        from sglang.srt.ulacache.pd_owner_receive_bindings import native_index_receive_state_indices
@@ -13374,7 +13412,6 @@ index 0000000000000000000000000000000000000000..8a5ff069b8a60183d3b70b01b5eda810
 +        return result
 +
 +    prealloc_class.__init__ = initialize_queue
-+    prealloc_class._allocatable_token_budgets = allocatable_tokens
 +    prealloc_class._send_kv_metadata = metadata
 +    prealloc_class._transfer_page_indices = pages
 +    transfer_class._commit_transfer_to_req = commit

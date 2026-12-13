@@ -329,7 +329,7 @@ def test_launch(role):
             ("--tp-size", "4"),
             ("--attn-dp-size", "1"),
             ("--page-size", "64"),
-            ("--context-length", "4608"),
+            ("--context-length", "4610"),
             ("--cuda-graph-backend-decode", "full"),
         ]:
             assert cmd[cmd.index(key) + 1] == expected
@@ -341,6 +341,76 @@ def test_launch(role):
             for item in cmd
         )
         assert bool(cfg) == (role in ("serve", "receiver", "decode"))
+
+
+@pytest.mark.parametrize(
+    "prompt,output", [(4096, 128), (4096, 512), (32768, 8192), (102400, 2048)]
+)
+def test_pinned_output_budget(srt, prompt, output):
+    args = LAUNCH["parse"](
+        ["plain", "--dry-run", "--input", str(prompt), "--output", str(output)]
+    )
+    cmd, _, _ = LAUNCH["launch"](args, REV)
+    context = int(cmd[cmd.index("--context-length") + 1])
+    # Execute both v0.5.22 limits with ample KV. The clients check exact counts.
+    worker = functions(
+        srt / "managers/tp_worker.py",
+        "get_worker_info",
+        page_interleave_shard_size=lambda _: 1,
+        get_schedule=lambda: NS(max_prefill_tokens=4096, max_queued_requests=None),
+    )
+    pool = NS(size=1 << 20, max_context_len=context)
+    allocator = NS(max_new_tokens_for_memory=lambda _, n, **kwargs: n)
+    runner = NS(
+        effective_logical_max_total_num_tokens=pool.size,
+        logical_max_total_num_tokens=pool.size,
+        max_running_requests=1,
+        token_to_kv_pool_allocator=allocator,
+        forward_stream=None,
+        req_to_token_pool=pool,
+        token_to_kv_pool=pool,
+    )
+    info = worker.get_worker_info(
+        NS(
+            model_config=NS(context_len=context),
+            model_runner=runner,
+            dllm_algorithm=None,
+            random_seed=0,
+            device="cpu",
+        )
+    )
+    scheduler = NS(
+        max_req_len=info[4],
+        max_new_tokens_limit=None,
+        max_total_num_tokens=pool.size,
+        kv_shard_widening=1,
+        page_size=64,
+        token_to_kv_pool_allocator=allocator,
+        sliding_window_size=None,
+        chunked_prefill_size=2048,
+    )
+    sampling = NS(max_new_tokens=output, min_new_tokens=0)
+    functions(
+        srt / "managers/scheduler.py", "init_req_max_new_tokens"
+    ).init_req_max_new_tokens(
+        scheduler, NS(origin_input_ids=range(prompt), sampling_params=sampling)
+    )
+    assert sampling.max_new_tokens == output
+
+
+def test_context_limit_and_receive_page_geometry():
+    args = LAUNCH["parse"](
+        ["receiver", "--dry-run", "--input", "4097", "--requests", "1"]
+    )
+    cmd, env, _ = LAUNCH["launch"](args, REV, context_limit=4227)
+    assert cmd[cmd.index("--context-length") + 1] == "4227"
+    assert env["ULACACHE_PD_RECEIVE_RECORDS"] == "4160"
+    with pytest.raises(ValueError, match="context"):
+        LAUNCH["launch"](args, REV, context_limit=4226)
+    for records in (4096, 4161):
+        args.receive_records = records
+        with pytest.raises(ValueError, match="page64"):
+            LAUNCH["launch"](args, REV)
 
 
 def test_offline_rejects_wrong_world_and_owner():
@@ -550,15 +620,20 @@ def test_target_pd_launch_and_capability(srt, monkeypatch):
         )
 
 
-def test_tp4_queue_maps_state_and_defers_release(srt):
-    import numpy as np
+@pytest.fixture
+def owner_queue(srt, request):
+    """Run v0.5.22's FIFO loop with CPU rows and no network or device allocator."""
+    import logging
+    from http import HTTPStatus
+    from unittest.mock import Mock
     from sglang.srt.ulacache.pd_owner_queue_bindings import bind_native_owner_pd_queues
-    from sglang.srt.ulacache.pd_owner_receive_bindings import (
-        retire_native_owner_receive_pages,
+    from ulacache.transfer.receive_window import (
+        PinnedRecordReceiveWindow,
+        ReceivePageAllocator,
     )
-    from ulacache.transfer.receive_window import ReceivePageAllocator
 
-    leases = ReceivePageAllocator(8)
+    degree, capacity = getattr(request, "param", (4, 512))
+    leases = ReceivePageAllocator(capacity // 64)
     pending = {}
 
     def reserve(room, pages, record_count):
@@ -570,26 +645,49 @@ def test_tp4_queue_maps_state_and_defers_release(srt):
                 leases.release(item[0], transport_quiesced=True)
                 del pending[room]
 
-    window = NS(
+    def publish(room):
+        lease, _, count = pending.pop(room)
+        leases.release(lease, transport_quiesced=True)
+        return count
+
+    class Window(NS):
+        available_records = PinnedRecordReceiveWindow.available_records
+
+    window = Window(
         rank=2,
-        degree=4,
+        degree=degree,
         page_size=64,
         reserve=reserve,
         logical_pages_freed=free,
         transfer_pages=lambda r: pending[r][0].pages,
-        available_records=512,
+        record_capacity=capacity,
+        pages=leases,
+        publish=publish,
     )
     pool = NS(
         flowkv_rank=2,
-        _flowkv_storage_size=4,
-        allocation_page_size=256,
+        _flowkv_storage_size=degree,
+        allocation_page_size=degree * 64,
         page_size=64,
         pd_receive_window=window,
     )
 
     class Allocator:
         _kvcache = pool
-        page_size = 256
+        page_size = pool.allocation_page_size
+        budget = 10000
+
+        def available_size(self):
+            return self.budget
+
+        def prealloc_fits(self, tree, full, swa, *, full_budget_tokens, **kwargs):
+            return full <= full_budget_tokens
+
+        def prealloc_ceiling_fits(self, full, swa):
+            return True
+
+        def translate_kv_indices_for_transfer(self, rows):
+            return rows
 
         def get_kvcache(self):
             return pool
@@ -597,26 +695,106 @@ def test_tp4_queue_maps_state_and_defers_release(srt):
         def _release_page_ids(self, *ids):
             pass
 
-    class Queue:
+    disagg = NS(
+        disaggregation_decode_host_receive_threshold=1.0,
+        disaggregation_decode_enable_radix_cache=degree == 8,
+    )
+    utils = functions(
+        srt / "utils/common.py",
+        "ceil_align",
+        "ceil_div",
+        "get_num_new_pages",
+        torch=torch,
+    )
+    methods = (
+        "pop_preallocated",
+        "_allocatable_token_budgets",
+        "_required_admission_tokens",
+        "_prealloc_reservation_fits",
+        "_pre_alloc_fill_len",
+        "_rebootstrap_prefill_len",
+        "_required_alloc_tokens",
+        "_need_space_for_single_req",
+        "_active_reserved_tokens",
+        "_active_req_count",
+        "_check_if_req_exceed_kv_capacity",
+        "_prealloc_kv_lens",
+        "_prealloc_required_tokens",
+    )
+    native = functions(
+        srt / "disaggregation/decode.py",
+        *methods,
+        torch=torch,
+        _is_npu=False,
+        get_disagg=lambda: disagg,
+        get_memory=lambda: NS(disable_radix_cache=degree == 4),
+        ensure_mamba_capacity=lambda *_: True,
+        CLIP_MAX_NEW_TOKEN=4096,
+        StateType=Mock(DSA="DSA"),
+        FINISH_ABORT=Exception,
+        ceil_align=utils.ceil_align,
+        get_num_new_pages=utils.get_num_new_pages,
+        kv_to_page_indices=functions(
+            srt / "mem_cache/common.py", "kv_to_page_indices"
+        ).kv_to_page_indices,
+        logger=logging.getLogger(__name__),
+        HTTPStatus=HTTPStatus,
+        prepare_abort=Mock(),
+    )
+    NativeQueue = type(
+        "NativeQueue", (), {name: getattr(native, name) for name in methods}
+    )
+
+    class Queue(NativeQueue):
         def __init__(self, requests, allocator, draft):
             self.token_to_kv_pool_allocator = allocator
             self.token_to_kv_pool = pool
             self.kv_manager = NS(
                 kv_args=NS(state_types=["DSA"], page_size=64),
                 attn_tp_rank=2,
-                attn_tp_size=4,
+                attn_tp_size=degree,
                 enable_deferred_decode_kv_release=True,
             )
-            self.transfer_queue = NS(enable_deferred_kv_release=True)
+            self.transfer_queue = NS(enable_deferred_kv_release=True, queue=[])
+            self.pp_size = 1
+            self.queue = []
+            self.retracted_queue = []
+            self.num_reserved_decode_tokens = 16
+            self.tree_cache = Mock()
+            self.scheduler = NS(
+                enable_priority_scheduling=False,
+                enable_hisparse=False,
+                enable_lora=False,
+                enable_decode_hicache=False,
+                last_batch=None,
+                waiting_queue=[],
+                running_batch=NS(reqs=[]),
+                output_streamer=Mock(),
+            )
+            self._resolve_pending_reqs = self._update_handshake_waiters = Mock()
+            self._uses_swa_tail_prealloc = self._uses_swa_reservation = lambda: False
+            self._hicache_pending_restore_tokens = lambda: 0
+            self._radix_full_evictable = lambda: 0
+            self.req_to_metadata_buffer_idx_allocator = NS(available_size=lambda: 2)
+            self.req_to_token_pool = NS(
+                available_size=lambda: 2,
+                req_to_token=torch.arange(512, 512 + 2 * 4608, dtype=torch.int32).view(
+                    2, -1
+                ),
+            )
+            self.allocations = []
 
-        def _allocatable_token_budgets(self):
-            return 10000
+        def _pre_alloc(self, req, prefix_indices, prefix_len, total_prefix_len):
+            self.allocations.append(req.bootstrap_room)
+            self.token_to_kv_pool_allocator.budget -= self._required_alloc_tokens(
+                fill_len=self._pre_alloc_fill_len(req), prefix_len=prefix_len
+            )
 
-        def _send_kv_metadata(self, request, rows, page, states):
+        def _send_kv_metadata(self, request, rows, page, states, **kwargs):
             assert page == 64
             assert (
                 self._transfer_page_indices(request, rows, page).tolist()
-                == states[0].tolist()
+                == states[0][kwargs.get("decode_prefix_len", 0) // page :].tolist()
             )
             return states[0].tolist()
 
@@ -628,17 +806,49 @@ def test_tp4_queue_maps_state_and_defers_release(srt):
             self._deferred_releases = [(request, 0, 60, 1, 4)]
 
     bind_native_owner_pd_queues(
-        Queue, Transfer, Allocator, dsa_state_type="DSA", target_only=True
+        Queue, Transfer, Allocator, dsa_state_type="DSA", target_only=degree == 4
     )
-    alloc = Allocator()
+    draft = None
+    if degree == 8:
+        # Keep the TP8 registration path and supply one CPU draft bank.
+        kv, index = torch.empty(64 * 656, dtype=torch.uint8), torch.empty(
+            8448, dtype=torch.uint8
+        )
+        window.add_index_page_banks = Mock()
+        window.add_sidecar_record_banks = Mock()
+        draft = NS(
+            page_size=64,
+            layer_num=1,
+            kv_buffer=[kv],
+            index_key_cache=NS(buffer=[index]),
+            get_contiguous_buf_infos=lambda: (
+                [kv.data_ptr()],
+                [kv.nbytes],
+                [kv.nbytes],
+            ),
+            get_state_buf_infos=lambda: ([index.data_ptr()], [index.nbytes], [8448]),
+        )
+    return Queue(None, Allocator(), draft), Transfer, native.prepare_abort
+
+
+def test_tp4_queue_maps_state_and_defers_release(owner_queue):
+    import numpy as np
+    from sglang.srt.ulacache.pd_owner_receive_bindings import (
+        retire_native_owner_receive_pages,
+    )
+
+    queue, Transfer, _ = owner_queue
+    Queue = type(queue)
+    alloc = queue.token_to_kv_pool_allocator
+    pool = queue.token_to_kv_pool
+    leases = pool.pd_receive_window.pages
     with pytest.raises(ValueError, match="draft"):
         Queue(None, alloc, object())
     pool.flowkv_rank = 3
     with pytest.raises(RuntimeError, match="rank"):
         Queue(None, alloc, None)
     pool.flowkv_rank = 2
-    queue = Queue(None, alloc, None)
-    assert queue._allocatable_token_budgets() == 512
+    assert queue._allocatable_token_budgets() == 10000
     request = NS(req=NS(bootstrap_room=13, kv=NS(cache_protected_len=0)))
     rows = torch.arange(256, 385)
     state = [np.array([4, 5, 6], dtype=np.int32)]
@@ -660,6 +870,93 @@ def test_tp4_queue_maps_state_and_defers_release(srt):
     assert leases.available_pages == 5
     alloc._release_page_ids(torch.tensor([1]))
     assert leases.available_pages == 8
+
+
+def pending_prompt(room, length=4096):
+    return NS(
+        waiting_for_input=True,
+        is_rebootstrap=False,
+        req=NS(
+            rid=str(room),
+            bootstrap_room=room,
+            kv=NS(req_pool_idx=room - 1),
+            origin_input_ids=range(length),
+            output_ids=[],
+            finished_reason=None,
+            return_logprob=False,
+            sampling_params=NS(max_new_tokens=128),
+        ),
+    )
+
+
+@pytest.mark.parametrize("owner_queue", [(4, 4096)], indirect=True)
+def test_pd_decode_budget_independent_of_receive_pages(owner_queue):
+    queue, _, abort = owner_queue
+    window = queue.token_to_kv_pool.pd_receive_window
+    prompt = pending_prompt(1)
+    queue.queue = [prompt]
+    queue.token_to_kv_pool_allocator.budget = 4223
+    assert queue.pop_preallocated() == ([], [])
+    assert not queue.allocations and window.available_records == 4096
+    queue.token_to_kv_pool_allocator.budget = 4224
+    assert queue.pop_preallocated() == ([prompt], [])
+    assert window.available_records == 0
+    assert not queue._check_if_req_exceed_kv_capacity(pending_prompt(2).req)
+    # Even after all leases drain, a 4097-row transfer cannot fit.
+    assert queue._check_if_req_exceed_kv_capacity(pending_prompt(2, 4097).req)
+    assert abort.call_args.kwargs["status_code"] == 400
+
+
+@pytest.mark.parametrize("owner_queue", [(4, 6144)], indirect=True)
+@pytest.mark.parametrize("length", [4096, 2049])
+def test_pd_rechecks_window_before_each_allocation(owner_queue, length):
+    queue, _, _ = owner_queue
+    window = queue.token_to_kv_pool.pd_receive_window
+    a, b = pending_prompt(1), pending_prompt(2, length)
+    queue.queue = [a, b]
+    assert queue.pop_preallocated() == ([a], [])
+    assert window.available_records == 2048
+    assert queue.pop_preallocated() == ([], [])
+    assert queue.queue == [b] and queue.allocations == [1]
+    assert window.publish(1) == 4096
+    assert queue.pop_preallocated() == ([b], [])
+    assert queue.allocations == [1, 2] and not queue.queue
+    assert window.available_records == 6144 - ((length + 63) // 64) * 64
+
+
+@pytest.mark.parametrize("owner_queue", [(4, 4160)], indirect=True)
+def test_pd_tail_uses_transfer_page_not_allocation_superpage(owner_queue):
+    queue, _, _ = owner_queue
+    a, b = pending_prompt(1), pending_prompt(2, 1)
+    queue.queue = [a, b]
+    assert queue.pop_preallocated() == ([a, b], [])
+    assert queue.token_to_kv_pool.pd_receive_window.available_records == 0
+
+
+@pytest.mark.parametrize("owner_queue", [(8, 512)], indirect=True)
+def test_pd_tp8_only_charges_uncached_pages_and_unlocks_on_wait(owner_queue):
+    queue, _, _ = owner_queue
+    window = queue.token_to_kv_pool.pd_receive_window
+    a, b = pending_prompt(1), pending_prompt(2)
+    queue.queue = [a, b]
+
+    def match(req):
+        req.lock = req.rid
+        return NS(
+            prefix_indices=range(3584),
+            l1_prefix_len=3584,
+            decode_prefix_len=3584,
+            restore_token_count=0,
+        )
+
+    queue._match_prefix_and_lock = match
+    assert not queue._check_if_req_exceed_kv_capacity(a.req)
+    assert queue.pop_preallocated() == ([a], [])
+    assert queue.allocations == [1] and window.available_records == 0
+    queue.tree_cache.unlock.assert_called_once_with(b.req.rid)
+    assert b.req.lock is None
+    assert window.publish(1) == 512
+    assert queue.pop_preallocated() == ([b], [])
 
 
 def test_pd_state_compaction_preserves_global_layer_ids(srt):
