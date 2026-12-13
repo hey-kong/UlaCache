@@ -744,6 +744,7 @@ def owner_queue(srt, request):
         "_send_kv_metadata",
         "pop_preallocated",
         "_allocatable_token_budgets",
+        "_prealloc_decode_reserve",
         "_required_admission_tokens",
         "_prealloc_reservation_fits",
         "_pre_alloc_fill_len",
@@ -801,7 +802,7 @@ def owner_queue(srt, request):
             self.pp_size = 1
             self.queue = []
             self.retracted_queue = []
-            self.num_reserved_decode_tokens = 16
+            self.num_reserved_decode_tokens = 512
             self.tree_cache = Mock()
             self.scheduler = NS(
                 enable_priority_scheduling=False,
@@ -820,11 +821,12 @@ def owner_queue(srt, request):
             self.req_to_metadata_buffer_idx_allocator = NS(
                 available_size=lambda: 2, alloc=lambda: 1
             )
+            row_width = max(4608, capacity)
             self.req_to_token_pool = NS(
                 available_size=lambda: 2,
-                req_to_token=torch.arange(512, 512 + 2 * 4608, dtype=torch.int32).view(
-                    2, -1
-                ),
+                req_to_token=torch.arange(
+                    512, 512 + 2 * row_width, dtype=torch.int32
+                ).view(2, -1),
             )
             self.allocations = []
 
@@ -862,8 +864,9 @@ def owner_queue(srt, request):
     draft = None
     if degree == 8:
         # Keep the TP8 registration path and supply one CPU draft bank.
-        kv, index = torch.empty(64 * 656, dtype=torch.uint8), torch.empty(
-            8448, dtype=torch.uint8
+        kv, index = (
+            torch.empty(64 * 656, dtype=torch.uint8),
+            torch.empty(8448, dtype=torch.uint8),
         )
         window.add_index_page_banks = Mock()
         window.add_sidecar_record_banks = Mock()
@@ -941,15 +944,18 @@ def pending_prompt(room, length=4096):
 
 
 @pytest.mark.parametrize("owner_queue", [(4, 4096)], indirect=True)
-def test_pd_decode_budget_independent_of_receive_pages(owner_queue):
+@pytest.mark.parametrize("reserve,required", [(16, 4224), (512, 4608)])
+def test_pd_decode_budget_independent_of_receive_pages(owner_queue, reserve, required):
     queue, _, abort = owner_queue
+    queue.num_reserved_decode_tokens = reserve
     window = queue.token_to_kv_pool.pd_receive_window
     prompt = pending_prompt(1)
     queue.queue = [prompt]
-    queue.token_to_kv_pool_allocator.budget = 4223
+    # Fresh prompts keep the full 512-token reserve even for 128 outputs.
+    queue.token_to_kv_pool_allocator.budget = required - 1
     assert queue.pop_preallocated() == ([], [])
     assert not queue.allocations and window.available_records == 4096
-    queue.token_to_kv_pool_allocator.budget = 4224
+    queue.token_to_kv_pool_allocator.budget = required
     assert queue.pop_preallocated() == ([prompt], [])
     assert window.available_records == 0
     assert not queue._check_if_req_exceed_kv_capacity(pending_prompt(2).req)
@@ -1073,9 +1079,44 @@ def test_tp4_recompute_requires_bound_receiver(srt, owner_queue):
         resolver(tp_worker=worker)
 
 
-@pytest.mark.parametrize("owner_queue", [(4, 4224)], indirect=True)
-@pytest.mark.parametrize("emitted", [1, 65, 127])
-def test_tp4_retract_recomputes_prefix_and_replays_boundary(srt, owner_queue, emitted):
+@pytest.mark.parametrize("owner_queue", [(4, 4224), (8, 4224)], indirect=True)
+def test_only_tp4_owner_recompute_caps_the_decode_reserve(owner_queue):
+    queue, _, _ = owner_queue
+    req = pending_prompt(1, 4098).req
+    req.pd_rebootstrap_in_progress = True
+    req.output_ids = range(254)
+    req.sampling_params.max_new_tokens = 256
+
+    # A prefix credit of 256 plus 4096 allocated slots leaves two more
+    # positions. Retractable KV must not erase the boundary replay reserve.
+    def required():
+        return queue._required_admission_tokens(req, 4096, 256, 512)
+
+    if queue._owner_receive_window.degree == 8:
+        assert required() == 4096 + 512
+        return
+    assert required() == 4096 + 2
+    queue.disagg.disaggregation_decode_retraction_backup = "cpu_tensor"
+    assert required() == 4096 + 512
+    queue.disagg.disaggregation_decode_retraction_backup = "recompute"
+    queue._owner_receive_window = None
+    assert required() == 4096 + 512
+
+
+@pytest.mark.parametrize(
+    "owner_queue,prompt,output,emitted,available,required",
+    [
+        ((4, 4224), 4096, 128, 1, 4608, 4224),
+        ((4, 4224), 4096, 128, 65, 4608, 4352),
+        ((4, 4224), 4096, 128, 127, 4608, 4352),
+        ((4, 40960), 32768, 8192, 8191, 41216, 40960),
+        ((4, 104448), 102400, 2048, 2047, 104704, 104448),
+    ],
+    indirect=["owner_queue"],
+)
+def test_tp4_retract_recomputes_prefix_and_replays_boundary(
+    srt, owner_queue, prompt, output, emitted, available, required
+):
     """Execute release, add, admission, send, leader dispatch and commit on CPU."""
     from unittest.mock import Mock
 
@@ -1084,11 +1125,12 @@ def test_tp4_retract_recomputes_prefix_and_replays_boundary(srt, owner_queue, em
     pool._ulacache_recompute_on_retract = True
     pool.device = "cpu"
     allocator = queue.token_to_kv_pool_allocator
+    allocator.budget = available
     window = pool.pd_receive_window
-    req = pending_prompt(1).req
-    generated = list(range(100, 100 + emitted))
+    req = pending_prompt(1, prompt).req
+    generated = [100 + i % 800 for i in range(emitted)]
     req.output_ids = generated.copy()
-    req.seqlen = 4096 + emitted
+    req.seqlen = prompt + emitted
     req.time_stats = Mock()
     req.kv.holds_kv = False
     req.retraction_count = 0
@@ -1098,7 +1140,7 @@ def test_tp4_retract_recomputes_prefix_and_replays_boundary(srt, owner_queue, em
     req.offload_kv_cache = functions(
         srt / "mem_cache/flowkv_owner_index.py", "cpu_copy"
     ).cpu_copy
-    req.sampling_params = Mock(max_new_tokens=128)
+    req.sampling_params = Mock(max_new_tokens=output)
     req.bootstrap_host, req.bootstrap_port, req.disagg_prefill_dp_rank = (
         "127.0.0.1",
         8998,
@@ -1155,8 +1197,8 @@ def test_tp4_retract_recomputes_prefix_and_replays_boundary(srt, owner_queue, em
     assert not queue.retracted_queue and queue.queue[0].is_rebootstrap
     assert req.output_ids == generated[:-1]
     assert req.pd_rebootstrap_forced_output_id == generated[-1]
-    assert queue._required_admission_tokens(req, 4096, 0, 0) == 4224
-    assert queue._required_admission_tokens(req, 4352, 0, 0) == 4352 + 16
+    follower = pending_prompt(2, 64)
+    queue.queue.append(follower)
 
     # Use the upstream leader election. Only rank 0 may submit /generate.
     submit = functions(
@@ -1178,17 +1220,27 @@ def test_tp4_retract_recomputes_prefix_and_replays_boundary(srt, owner_queue, em
             submit(mgr, receiver, payload)
 
     queue.kv_manager.submit_prefill_recompute = dispatch
-    (entry,), failed = queue.pop_preallocated()
-    assert not failed
+    assert queue._prealloc_required_tokens(req)[0] == required
+    allocator.budget = required - 1
+    assert queue.pop_preallocated() == ([], [])
+    assert not queue.allocations and window.available_records == window.record_capacity
+    executor.submit.assert_not_called()
+    allocator.budget = available
+    entry = queue.queue[0]
+    assert queue.pop_preallocated() == ([entry], [])
+    assert queue.queue == [follower]
+    allocated = available - allocator.budget
+    assert queue._required_admission_tokens(req, allocated, 0, 0) == required
+    assert req.sampling_params.max_new_tokens == output
     executor.submit.assert_called_once()
     payload = executor.submit.call_args.args[-1]
-    assert payload["input_ids"] == list(range(4096)) + generated[:-1]
+    assert payload["input_ids"] == list(range(prompt)) + generated[:-1]
     assert payload["sampling_params"]["max_new_tokens"] == 1
     assert payload["bootstrap_room"] == 1
     pages, _, states = receiver.send_metadata.call_args.args
-    assert len(pages) == (4096 + emitted - 1 + 63) // 64
+    assert len(pages) == (prompt + emitted - 1 + 63) // 64
     assert pages.tolist() == states[0].tolist()
-    assert window.available_records == 4224 - 64 * len(pages)
+    assert window.available_records == window.record_capacity - 64 * len(pages)
 
     # The prefill handoff (999) must not replace or re-score an emitted token.
     transfer = Transfer()
@@ -1206,7 +1258,7 @@ def test_tp4_retract_recomputes_prefix_and_replays_boundary(srt, owner_queue, em
     transfer.metadata_buffers = NS(get_buf=lambda _: buf)
     transfer._commit_transfer_to_req(entry)
     assert req.output_ids == generated and req.pd_rebootstrap_forced_output_id is None
-    assert window.available_records == 4224
+    assert window.available_records == window.record_capacity
     receiver.clear.assert_called_once_with()
 
     # Also exercise the native non-speculative handoff to the next Decode step.
@@ -1235,10 +1287,14 @@ def test_tp4_retract_recomputes_prefix_and_replays_boundary(srt, owner_queue, em
     future_map = Mock()
     prebuilt.prepare_for_prebuilt(batch)
     prebuilt.process_prebuilt(batch, future_map)
-    assert batch.seq_lens.tolist() == [4096 + emitted - 1]
+    assert batch.seq_lens.tolist() == [prompt + emitted - 1]
     assert not req.pd_rebootstrap_in_progress and not req.is_retracted
     future_map.stash.assert_called_once()
     assert future_map.stash.call_args.args[1].bonus_tokens.tolist() == generated[-1:]
+    # Once the recovered request finishes, the next FIFO entry can proceed.
+    allocator.budget = available
+    assert queue.pop_preallocated() == ([follower], [])
+    executor.submit.assert_called_once()
 
 
 @pytest.mark.parametrize("owner_queue", [(4, 4096)], indirect=True)

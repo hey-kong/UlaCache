@@ -318,10 +318,27 @@ index d31682c77366948f44168b57934c8414273f7f47..240bd62c695cd561912fd21c3282c6ef
      kv_data_ptrs: List[int]
      kv_data_lens: List[int]
 diff --git a/python/sglang/srt/disaggregation/decode.py b/python/sglang/srt/disaggregation/decode.py
-index d6621f79959f6fdf10d0f122633ce0284001fc06..10e5622ee5c538c05701dd2571cbca1ce089401f 100644
+index d6621f79959f6fdf10d0f122633ce0284001fc06..63683d9154c7c7f815db6bbf4e55721d75c4855a 100644
 --- a/python/sglang/srt/disaggregation/decode.py
 +++ b/python/sglang/srt/disaggregation/decode.py
-@@ -485,11 +485,18 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+@@ -482,14 +482,36 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+             or self.token_to_kv_pool_allocator.prealloc_fits_assumes_reclaim()
+         )
+ 
++    def _prealloc_decode_reserve(self, req: Req, allocated_len: int) -> int:
++        window = getattr(self, "_owner_receive_window", None)
++        if (
++            getattr(req, "pd_rebootstrap_in_progress", False)
++            and window is not None
++            and window.degree == 4
++            and get_disagg().disaggregation_decode_retraction_backup == "recompute"
++        ):
++            # The final allocation page may already cover the replayed boundary
++            # and the remaining output. Only reserve growth beyond those slots.
++            max_len = len(req.origin_input_ids) + req.sampling_params.max_new_tokens
++            return min(self.num_reserved_decode_tokens, max(0, max_len - allocated_len))
++        return self.num_reserved_decode_tokens
++
      def _required_admission_tokens(
          self, req: Req, allocated_tokens: int, prefix_len: int, retractable_tokens: int
      ) -> int:
@@ -332,8 +349,10 @@ index d6621f79959f6fdf10d0f122633ce0284001fc06..10e5622ee5c538c05701dd2571cbca1c
 +            # Only the emitted IDs included in P's recomputed KV have been
 +            # charged already. The popped boundary still needs one Decode row.
 +            remaining = max(0, remaining - len(req.output_ids))
++        reserve = self._prealloc_decode_reserve(req, prefix_len + allocated_tokens)
          return max(
-             allocated_tokens + self.num_reserved_decode_tokens,
+-            allocated_tokens + self.num_reserved_decode_tokens,
++            allocated_tokens + reserve,
              self._rebootstrap_prefill_len(req)
              - prefix_len
 -            + min(req.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKEN)
@@ -341,7 +360,22 @@ index d6621f79959f6fdf10d0f122633ce0284001fc06..10e5622ee5c538c05701dd2571cbca1c
              - retractable_tokens,
          )
  
-@@ -738,6 +745,11 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+@@ -574,11 +596,12 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+             # Match the allocator, which charges whole pages for both pools.
+             full_len = ceil_align(full_len, page_size)
+             swa_len = ceil_align(swa_len, page_size)
+-        swa_reserved = self.num_reserved_decode_tokens
++        reserve = self._prealloc_decode_reserve(req, full_len)
++        swa_reserved = reserve
+         if get_memory().disable_radix_cache:
+             swa_reserved = 0
+         return (
+-            full_len + self.num_reserved_decode_tokens,
++            full_len + reserve,
+             swa_len + swa_reserved,
+         )
+ 
+@@ -738,6 +761,11 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
  
          kv_args.ib_device = get_disagg().disaggregation_ib_device
          kv_args.gpu_id = get_device().gpu_id
@@ -353,7 +387,7 @@ index d6621f79959f6fdf10d0f122633ce0284001fc06..10e5622ee5c538c05701dd2571cbca1c
          kv_manager_class = get_kv_class(self.transfer_backend, KVClassType.MANAGER)
          kv_manager = kv_manager_class(
              kv_args,
-@@ -800,7 +812,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+@@ -800,7 +828,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
          if not is_retracted and not is_rebootstrap and is_unadmitted_reject(req):
              self.scheduler.retire_unadmitted_request(req)
              return
@@ -365,7 +399,7 @@ index d6621f79959f6fdf10d0f122633ce0284001fc06..10e5622ee5c538c05701dd2571cbca1c
              if req.output_ids:
                  req.pd_rebootstrap_forced_output_id = req.output_ids.pop()
              req.pd_rebootstrap_in_progress = True
-@@ -965,6 +980,19 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+@@ -965,6 +996,19 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                          f"Request {req.rid} requires too many SWA KV tokens for "
                          f"decode preallocation: {swa_required} > {swa_capacity}"
                      )
@@ -385,7 +419,7 @@ index d6621f79959f6fdf10d0f122633ce0284001fc06..10e5622ee5c538c05701dd2571cbca1c
          if message is not None:
              logger.error(message)
              prepare_abort(req, message, status_code=HTTPStatus.BAD_REQUEST)
-@@ -1538,12 +1566,41 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+@@ -1538,12 +1582,41 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
              elif swa_allocatable_tokens is not None:
                  swa_required_for_admission = full_required_for_admission
  
@@ -428,7 +462,7 @@ index d6621f79959f6fdf10d0f122633ce0284001fc06..10e5622ee5c538c05701dd2571cbca1c
                  if prefix_match is not None and prefix_match.l1_prefix_len > 0:
                      self.tree_cache.unlock(decode_req.req.lock)
                      decode_req.req.lock = None
-@@ -1573,6 +1630,18 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+@@ -1573,6 +1646,18 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                      failed_reqs.append(decode_req)
                      indices_to_remove.add(i)
                      continue
