@@ -83,7 +83,7 @@ class FlashAGIndexOwner(IndexTransport):
             )
         self._ops = ops
         compact_default = (
-            "1" if ops.target() == "h200" and self.world_size == 8 else "0"
+            "1" if ops.target() == "h200" and self.world_size in (4, 8) else "0"
         )
         compact = os.environ.get(
             "UDCACHE_INDEX_COMPACT_SCORES",
@@ -108,9 +108,11 @@ class FlashAGIndexOwner(IndexTransport):
             raise NotImplementedError(
                 "This portable H200 binding exposes compact FP32 scores only"
             )
-        if self.compact_scores and (ops.target() != "h200" or self.world_size != 8):
+        if self.compact_scores and (
+            ops.target() != "h200" or self.world_size not in (4, 8)
+        ):
             raise ValueError(
-                "Compact CP scores require the validated H200 eight-rank FlashAG transport"
+                "Compact CP scores require the SM90 four- or eight-rank FlashAG transport"
             )
         table = ops.POLICY_BY_WORLD[self.world_size]
         # Same top-band extension as vendor PROBE_MAX_KB, private to this owner.
@@ -173,6 +175,8 @@ class FlashAGIndexOwner(IndexTransport):
             peers = self._handle.get_buffer_ptrs()
         else:
             peers = self._handle.buffer_ptrs
+        if len(peers) != self.world_size or not all(peers):
+            raise RuntimeError("FlashAG peer mappings disagree with the TP group")
         self._peer_table = torch.tensor(
             [int(peers[rank]) for rank in range(self.world_size)],
             dtype=torch.int64,

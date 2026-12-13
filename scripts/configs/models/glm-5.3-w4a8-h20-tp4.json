@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "framework_release": "v0.5.22",
+  "adapter": "native_tp",
+  "options": {
+    "native_kv_format": "scaled656",
+    "index_sharding": true,
+    "cpu_offload": true,
+    "cpu_slots": 65536,
+    "prefill_window_rows": 4096,
+    "prefetch": {"enabled": true, "completion": "layer"},
+    "host_exchange_blocks": 64,
+    "host_exchange_threads": 256,
+    "local_eviction_policy": "age_lru",
+    "cache_capacity_multiplier": 3.0
+  }
+}

@@ -277,7 +277,9 @@ def run_point(args):
     }
     control = None
     if getattr(args, "native_scheduler_receipt", None):
-        from sglang.srt.ulacache.native_scheduler_admission import NativeSchedulerControl
+        from sglang.srt.ulacache.native_scheduler_admission import (
+            NativeSchedulerControl,
+        )
 
         control = NativeSchedulerControl(args.native_scheduler_receipt)
         try:
@@ -457,6 +459,17 @@ def run_point(args):
                     and by_rank[rank]["native_waiting_count"] == count
                     and by_rank[rank]["waiting_keys"] == expected
                 )
+            if args.world_size == 4:
+                ready &= (
+                    len(receipts) == 4
+                    and {r["global_rank"] for r in receipts} == set(range(4))
+                    and all(
+                        r["world_size"] == 4
+                        and r["attn_dp_rank"] == 0
+                        and r["waiting_keys"] == expected
+                        for r in receipts
+                    )
+                )
             if ready:
                 break
             if time.monotonic() > deadline:
@@ -488,6 +501,17 @@ def run_point(args):
         )
         records = [f.result() for f in futures]
         idle(url)
+        if args.world_size == 4:
+            from ulacache.tools.snapshot.tp4 import check_restore_reports
+
+            restores = [
+                json.loads(path.read_bytes())
+                for path in args.receipts.glob("restore.*.json")
+            ]
+            check_restore_reports(
+                [row for row in restores if row["request_cohort"] == cohort],
+                [r["key"] for r in routes],
+            )
         if replay is not None:
             receipts = [
                 json.loads(path.read_bytes())
@@ -495,7 +519,9 @@ def run_point(args):
             ]
             receipts = [r for r in receipts if r["request_cohort"] == cohort]
             expected_receipts = (
-                8 if args.attn_dp_size == 1 else sum(c > 0 for c in counts)
+                args.world_size
+                if args.attn_dp_size == 1
+                else sum(c > 0 for c in counts)
             )
             if len(receipts) != expected_receipts or not all(
                 r["complete"]
@@ -602,7 +628,10 @@ def main():
         help="Optional scheduler trace directory; verify worker hooks before KV IO",
     )
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--world-size", type=int, choices=(4, 8), default=8)
     args = parser.parse_args()
+    if args.world_size == 4 and args.attn_dp_size != 1:
+        parser.error("TP4 requires attention DP1")
     if args.trace_dir:
         validate_sparse_trace_startup(
             dict(
@@ -611,7 +640,8 @@ def main():
                 UDCACHE_SPARSE_TRACE_REQUESTS="16",
                 UDCACHE_SPARSE_TRACE_QUERY_ROWS="48",
                 UDCACHE_SPARSE_TRACE_FRAMES="512",
-            )
+            ),
+            ranks=args.world_size,
         )
     batches = [int(n) for n in args.batch_sizes.split(",")]
     if args.rounds < 1 or not batches or min(batches) < 1 or args.output_tokens <= 128:
@@ -619,7 +649,7 @@ def main():
             "Positive batches/rounds and more than128 output tokens are required"
         )
     args.max_local_bs = args.max_local_bs or (64 if args.attn_dp_size == 1 else 32)
-    args.world_size = 8
+
     args.admission_receipts = args.receipts
     args.native_scheduler_receipt = (
         args.receipts / "scheduler_control.rank0.json"
