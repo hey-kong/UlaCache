@@ -317,11 +317,62 @@ index d31682c77366948f44168b57934c8414273f7f47..240bd62c695cd561912fd21c3282c6ef
      engine_rank: int
      kv_data_ptrs: List[int]
      kv_data_lens: List[int]
+diff --git a/python/sglang/srt/disaggregation/common/conn.py b/python/sglang/srt/disaggregation/common/conn.py
+index a6834df2c5fc4f0cb9e9bc7fc9d1bafb1c1dee69..c736795193001e23b310d7cb29b56ce35aa69635 100644
+--- a/python/sglang/srt/disaggregation/common/conn.py
++++ b/python/sglang/srt/disaggregation/common/conn.py
+@@ -2218,6 +2218,13 @@ class CommonKVReceiver(BaseKVReceiver):
+                 f"prefill={info.decode_allocation_policy}, decode={policy}. "
+                 "Set --disaggregation-decode-allocation-policy identically on both roles."
+             )
++        elif getattr(self.kv_mgr, "paged_c4_rank", None) is not None and (
++            info.attn_tp_size != 4 or info.attn_cp_size != 1 or info.dp_size != 1
++            or info.pp_size != 1 or info.page_size != 256
++            or info.target_tp_ranks != [self.kv_mgr.paged_c4_rank]
++            or info.enable_dsa_cache_layer_split or info.dsv41_spec_layout is not None
++        ):
++            reason = "Paged C4 requires a matching target-only TP4 V4 prefill peer"
+         elif policy == "prefill_complete" and (
+             info.attn_tp_size != 1 or info.attn_cp_size != 1 or info.pp_size != 1
+         ):
 diff --git a/python/sglang/srt/disaggregation/decode.py b/python/sglang/srt/disaggregation/decode.py
-index d6621f79959f6fdf10d0f122633ce0284001fc06..63683d9154c7c7f815db6bbf4e55721d75c4855a 100644
+index d6621f79959f6fdf10d0f122633ce0284001fc06..58cdcf70f2abaecddca1365452f6424c33d002e3 100644
 --- a/python/sglang/srt/disaggregation/decode.py
 +++ b/python/sglang/srt/disaggregation/decode.py
-@@ -482,14 +482,36 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+@@ -443,6 +443,32 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+                 "(e.g. GQA, MHA). MLA models should not set this flag."
+             )
+         self.kv_manager = self._init_kv_manager()
++        c4 = getattr(self.token_to_kv_pool, "pd_c4_window", None)
++        if c4 is not None:
++            if (
++                self.transfer_backend != TransferBackend.MOONCAKE
++                or self.draft_token_to_kv_pool is not None
++                or not self.is_mla_backend
++                or not self.transfer_queue.enable_deferred_kv_release
++                or not self.kv_manager.enable_deferred_decode_kv_release
++                or self.kv_manager.attn_tp_size != c4.degree
++                or self.kv_manager.attn_tp_rank != c4.rank
++                or self.kv_manager.kv_args.mla_compression_ratios is None
++                or self.scheduler.enable_decode_hicache
++            ):
++                raise ValueError("C4 PD requires deferred Mooncake release on the owner TP group")
++            from sglang.srt.model_executor.pool_configurator import compute_swa_request_cap
++
++            if not self._uses_swa_tail_prealloc() or not self.scheduler.sliding_window_size:
++                raise ValueError("Paged C4 requires native SWA tail allocation")
++            self._owner_receive_window = c4
++            self.kv_manager.paged_c4_rank = c4.rank
++            # Mirror the V4 allocator's worst-case live window, including
++            # page padding, eviction lag and space for the next decode step.
++            self._c4_swa_cap = compute_swa_request_cap(
++                page_size=c4.page_size, window=self.scheduler.sliding_window_size,
++                attn_dp_size=1, max_running_requests=1,
++            )
+         if self.enable_staging:
+             self.transfer_queue._init_staging_handler(self.kv_manager)
+ 
+@@ -482,14 +508,36 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
              or self.token_to_kv_pool_allocator.prealloc_fits_assumes_reclaim()
          )
  
@@ -360,7 +411,27 @@ index d6621f79959f6fdf10d0f122633ce0284001fc06..63683d9154c7c7f815db6bbf4e55721d
              - retractable_tokens,
          )
  
-@@ -574,11 +596,12 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+@@ -557,10 +605,19 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+         return seq_len - window_start
+ 
+     def _swa_retractable_len(self, req: Req) -> int:
++        if getattr(self, "_c4_swa_cap", None) is not None:
++            return self._swa_tail_len(len(req.origin_input_ids) + max(0, len(req.output_ids) - 1))
+         if not self._uses_swa_tail_prealloc():
+             return len(req.origin_input_ids) + len(req.output_ids)
+         return self._swa_tail_len(len(req.origin_input_ids)) + len(req.output_ids)
+ 
++    def _c4_swa_demand(self, req: Req, tail_len: int, *, replay: bool) -> int:
++        remaining = req.sampling_params.max_new_tokens
++        if replay:
++            # The popped boundary is still due on D.
++            remaining = max(0, remaining - len(req.output_ids))
++        return min(self._c4_swa_cap, tail_len + min(remaining, CLIP_MAX_NEW_TOKEN))
++
+     def _prealloc_kv_lens(self, req: Req) -> Tuple[int, int]:
+         allocated_kv_len = self._pre_alloc_fill_len(req)
+         if self._uses_swa_tail_prealloc():
+@@ -574,11 +631,12 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
              # Match the allocator, which charges whole pages for both pools.
              full_len = ceil_align(full_len, page_size)
              swa_len = ceil_align(swa_len, page_size)
@@ -375,10 +446,12 @@ index d6621f79959f6fdf10d0f122633ce0284001fc06..63683d9154c7c7f815db6bbf4e55721d
              swa_len + swa_reserved,
          )
  
-@@ -738,6 +761,11 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+@@ -738,6 +796,13 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
  
          kv_args.ib_device = get_disagg().disaggregation_ib_device
          kv_args.gpu_id = get_device().gpu_id
++        if getattr(self.token_to_kv_pool, "pd_c4_window", None) is not None:
++            kv_args.require_c4_registration = True
 +        direct_receiver = getattr(self.token_to_kv_pool, "pd_direct_receiver", None)
 +        if direct_receiver is not None:
 +            kv_args.additional_kv_regions = direct_receiver.additional_registration_regions()
@@ -387,7 +460,7 @@ index d6621f79959f6fdf10d0f122633ce0284001fc06..63683d9154c7c7f815db6bbf4e55721d
          kv_manager_class = get_kv_class(self.transfer_backend, KVClassType.MANAGER)
          kv_manager = kv_manager_class(
              kv_args,
-@@ -800,7 +828,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+@@ -800,7 +865,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
          if not is_retracted and not is_rebootstrap and is_unadmitted_reject(req):
              self.scheduler.retire_unadmitted_request(req)
              return
@@ -399,7 +472,7 @@ index d6621f79959f6fdf10d0f122633ce0284001fc06..63683d9154c7c7f815db6bbf4e55721d
              if req.output_ids:
                  req.pd_rebootstrap_forced_output_id = req.output_ids.pop()
              req.pd_rebootstrap_in_progress = True
-@@ -965,6 +996,19 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+@@ -965,6 +1033,19 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                          f"Request {req.rid} requires too many SWA KV tokens for "
                          f"decode preallocation: {swa_required} > {swa_capacity}"
                      )
@@ -419,7 +492,35 @@ index d6621f79959f6fdf10d0f122633ce0284001fc06..63683d9154c7c7f815db6bbf4e55721d
          if message is not None:
              logger.error(message)
              prepare_abort(req, message, status_code=HTTPStatus.BAD_REQUEST)
-@@ -1538,12 +1582,41 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+@@ -978,6 +1059,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+             self.add(req, is_retracted=is_retracted)
+ 
+     def release_memory_occupation(self):
++        c4 = getattr(self.token_to_kv_pool, "pd_c4_window", None)
++        if c4 is not None:
++            c4.require_retired()
+         self._cancel_prefill_dp_rank_queries()
+         self.queue.clear()
+         for req in self.retracted_queue:
+@@ -1527,23 +1611,54 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+             if uses_swa_tail_prealloc:
+                 _, swa_required = self._prealloc_required_tokens(decode_req.req)
+                 _, swa_len = self._prealloc_kv_lens(decode_req.req)
+-                max_new_tokens = min(
+-                    decode_req.req.sampling_params.max_new_tokens,
+-                    CLIP_MAX_NEW_TOKEN,
++                demand = swa_len + min(
++                    decode_req.req.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKEN
+                 )
++                if getattr(self, "_c4_swa_cap", None) is not None:
++                    demand = self._c4_swa_demand(
++                        decode_req.req, swa_len, replay=decode_req.is_rebootstrap
++                    )
+                 swa_required_for_admission = max(
+-                    swa_required,
+-                    swa_len + max_new_tokens - retractable_swa_tokens,
++                    swa_required, demand - retractable_swa_tokens
+                 )
              elif swa_allocatable_tokens is not None:
                  swa_required_for_admission = full_required_for_admission
  
@@ -462,7 +563,7 @@ index d6621f79959f6fdf10d0f122633ce0284001fc06..63683d9154c7c7f815db6bbf4e55721d
                  if prefix_match is not None and prefix_match.l1_prefix_len > 0:
                      self.tree_cache.unlock(decode_req.req.lock)
                      decode_req.req.lock = None
-@@ -1573,6 +1646,18 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+@@ -1573,6 +1688,18 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                      failed_reqs.append(decode_req)
                      indices_to_remove.add(i)
                      continue
@@ -481,8 +582,115 @@ index d6621f79959f6fdf10d0f122633ce0284001fc06..63683d9154c7c7f815db6bbf4e55721d
              dst_kv_indices = self._pre_alloc(
                  decode_req.req,
                  prefix_indices,
+@@ -1791,6 +1918,23 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+         )
+         assert decode_req.metadata_buffer_index is not None
+         page_indices = self._transfer_page_indices(decode_req, kv_indices, page_size)
++        c4 = getattr(self.token_to_kv_pool, "pd_c4_window", None)
++        if c4 is not None:
++            if (
++                page_size != c4.page_size
++                or metadata_kwargs.get("decode_prefix_len", 0)
++                or "device_kv_indices" in metadata_kwargs
++                or _is_fake_transfer(decode_req.req)
++            ):
++                raise ValueError("Expected complete native V4 Mooncake destinations")
++            # P slices both vectors by the same chunk. Index and C128 stay
++            # on logical device pages, SWA and compressor state keep their
++            # independent native state_indices. Only C4 uses the leased pages.
++            metadata_kwargs["device_kv_indices"] = page_indices
++            page_indices = c4.reserve(
++                decode_req, page_indices, self._rebootstrap_prefill_len(decode_req.req)
++            )
++            decode_req.c4_window = c4
+         if (
+             metadata_kwargs.get("destination") != KVTransferDestination.HOST
+             and self.transfer_queue.enable_staging
+@@ -2082,9 +2226,12 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+             and len(self.scheduler.running_batch.reqs) > 0
+         ):
+             need_swa_space_for_single_req = max(
+-                self._swa_tail_len(len(x.origin_input_ids))
+-                + min(x.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKEN)
+-                - retractable_swa_tokens
++                (
++                    self._c4_swa_demand(x, self._swa_retractable_len(x), replay=True)
++                    if getattr(self, "_c4_swa_cap", None) is not None
++                    else self._swa_tail_len(len(x.origin_input_ids))
++                    + min(x.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKEN)
++                ) - retractable_swa_tokens
+                 for x in self.scheduler.running_batch.reqs
+             )
+ 
+@@ -2577,6 +2724,14 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
+             decode_req.kv_receiver = None
+             return
+ 
++        c4 = getattr(decode_req, "c4_window", None)
++        if c4 is not None:
++            if isinstance(decode_req.req.finished_reason, FINISH_ABORT):
++                decode_req.kv_receiver.clear()
++                decode_req.kv_receiver = None
++                return
++            c4.publish(decode_req)
++            decode_req.c4_window = None
+         self._commit_hicache_local_restore_to_req(decode_req)
+ 
+         # Case 3: Success - commit the transfer
+@@ -2711,6 +2866,11 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
+         kv_manager._staging_handler = self.staging_handler
+ 
+     def _release_request(self, decode_req: DecodeRequest) -> None:
++        c4 = getattr(decode_req, "c4_window", None)
++        if c4 is not None:
++            # A failed transfer reaches here only after all writers drained.
++            c4.retire(decode_req, transport_quiesced=True)
++            decode_req.c4_window = None
+         if self.enable_host_receive:
+             discard_kv_cache_backup(decode_req.req, self.tree_cache, "host_pool")
+             if decode_req.host_staged:
+@@ -2940,9 +3100,14 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
+             return
+         host_ready = torch.tensor(
+             [
+-                req.kv_receiver.is_abort_release_safe()
+-                for req, _, _, _, _ in self._deferred_releases
+-                if self.enable_host_receive and req.host_staged
++                (
++                    req.kv_receiver.kv_mgr.is_abort_release_safe(req.req.bootstrap_room, acks)
++                    if getattr(req, "c4_window", None) is not None
++                    else req.kv_receiver.is_abort_release_safe()
++                )
++                for req, _, _, _, acks in self._deferred_releases
++                if (self.enable_host_receive and req.host_staged)
++                or getattr(req, "c4_window", None) is not None
+             ],
+             dtype=torch.int32,
+         )
+@@ -2963,7 +3128,9 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
+             required_acks,
+         ) in self._deferred_releases:
+             room = decode_req.req.bootstrap_room
+-            if self.enable_host_receive and decode_req.host_staged:
++            if (self.enable_host_receive and decode_req.host_staged) or getattr(
++                decode_req, "c4_window", None
++            ) is not None:
+                 if next(host_ready):
+                     to_release.append((decode_req, start_time, idx, room, True))
+                 else:
+@@ -3004,6 +3171,10 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
+ 
+     def release_memory_occupation(self):
+         """Clean up in-flight transfers before releasing GPU memory."""
++        if any(getattr(req, "c4_window", None) is not None for req in self.queue) or any(
++            getattr(req, "c4_window", None) is not None for req, *_ in self._deferred_releases
++        ):
++            raise RuntimeError("Drain C4 transfers before releasing memory")
+         self.queue.clear()
+         # Pool is being torn down; drop held entries without per-request release.
+         self._deferred_releases.clear()
 diff --git a/python/sglang/srt/disaggregation/mooncake/conn.py b/python/sglang/srt/disaggregation/mooncake/conn.py
-index 04714abf249ee3f03d97f888bd1c7eb890a8acad..69aa3081f8b3ef053a8169b182ddfb78758b60c3 100644
+index 04714abf249ee3f03d97f888bd1c7eb890a8acad..5b2939a96bb1a3a92ff07398819a96634f886ba4 100644
 --- a/python/sglang/srt/disaggregation/mooncake/conn.py
 +++ b/python/sglang/srt/disaggregation/mooncake/conn.py
 @@ -101,6 +101,7 @@ class TransferInfo:
@@ -535,18 +743,20 @@ index 04714abf249ee3f03d97f888bd1c7eb890a8acad..69aa3081f8b3ef053a8169b182ddfb78
          add(self.kv_args.aux_data_ptrs, self.kv_args.aux_data_lens)
          for ptrs, lens in zip(
              self.kv_args.state_data_ptrs, self.kv_args.state_data_lens
-@@ -389,7 +400,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
+@@ -389,7 +400,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
          regions = self._registerable_regions()
          if regions:
              ptrs, lens = zip(*regions)
 -            self.engine.batch_register(list(ptrs), list(lens))
 +            status = self.engine.batch_register(list(ptrs), list(lens))
++            if getattr(self.kv_args, "require_c4_registration", False) and status != 0:
++                raise RuntimeError(f"Paged C4 Mooncake registration failed: {status}")
 +            if self.kv_args.requires_direct_kv and status != 0:
 +                raise RuntimeError(f'Canonical KV registration failed: {status}')
  
      def deregister_buffer_to_engine(self):
          regions = self._registerable_regions()
-@@ -2538,6 +2551,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
+@@ -2538,6 +2553,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                          is_dcp_transfer = (
                              target_rank_registration_info.requires_dcp_relayout
                          )
@@ -555,7 +765,7 @@ index 04714abf249ee3f03d97f888bd1c7eb890a8acad..69aa3081f8b3ef053a8169b182ddfb78
                          chunked_dst_device_kv_indice = None
                          if is_dcp_transfer:
                              if req.dst_device_kv_indices is not None:
-@@ -2584,6 +2599,16 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
+@@ -2584,6 +2601,16 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                              or skip_kv
                          ):
                              ret = 0
@@ -572,7 +782,7 @@ index 04714abf249ee3f03d97f888bd1c7eb890a8acad..69aa3081f8b3ef053a8169b182ddfb78
                          elif is_dcp_transfer:
                              dcp_token_item_lens = (
                                  target_rank_registration_info.dcp_token_item_lens
-@@ -3299,6 +3324,11 @@ class MooncakeKVReceiver(MooncakeFailureExceptionMixin, CommonKVReceiver):
+@@ -3299,6 +3326,11 @@ class MooncakeKVReceiver(MooncakeFailureExceptionMixin, CommonKVReceiver):
              )
              dst_tp_rank = str(tp_rank).encode("ascii")
              dst_attn_tp_size = str(self.kv_mgr.attn_tp_size).encode("ascii")
@@ -584,7 +794,7 @@ index 04714abf249ee3f03d97f888bd1c7eb890a8acad..69aa3081f8b3ef053a8169b182ddfb78
              dst_kv_item_len = str(kv_item_len).encode("ascii")
              dst_dcp_size = str(self.kv_mgr.dcp_size).encode("ascii")
              dst_dcp_rank = str(self.kv_mgr.dcp_rank).encode("ascii")
-@@ -3365,6 +3395,7 @@ class MooncakeKVReceiver(MooncakeFailureExceptionMixin, CommonKVReceiver):
+@@ -3365,6 +3397,7 @@ class MooncakeKVReceiver(MooncakeFailureExceptionMixin, CommonKVReceiver):
          state_indices: Optional[List] = None,
          decode_prefix_len: Optional[int] = None,
          device_kv_indices: Optional[npt.NDArray[np.int32]] = None,
@@ -592,7 +802,7 @@ index 04714abf249ee3f03d97f888bd1c7eb890a8acad..69aa3081f8b3ef053a8169b182ddfb78
      ):
          if self.bootstrap_infos is None:
              self.kv_mgr.record_failure(
-@@ -3408,6 +3439,7 @@ class MooncakeKVReceiver(MooncakeFailureExceptionMixin, CommonKVReceiver):
+@@ -3408,6 +3441,7 @@ class MooncakeKVReceiver(MooncakeFailureExceptionMixin, CommonKVReceiver):
                                  if not is_dummy and device_kv_indices is not None
                                  else b""
                              ),
@@ -11292,10 +11502,10 @@ index 0000000000000000000000000000000000000000..8dd4ac5801e20375f681105935af9752
 +    runpy.run_module('sglang.launch_server', run_name='__main__')
 diff --git a/python/sglang/srt/ulacache/native_paged_pool.py b/python/sglang/srt/ulacache/native_paged_pool.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..c7b2688e2461dcf34f9533fb9d0e43a87ad7639c
+index 0000000000000000000000000000000000000000..ee54aaa74dd6556a3e3e6c60df037e4e20f262b3
 --- /dev/null
 +++ b/python/sglang/srt/ulacache/native_paged_pool.py
-@@ -0,0 +1,325 @@
+@@ -0,0 +1,393 @@
 +"""Bind native compressed MLA pools to independent paged cache handles."""
 +
 +from dataclasses import dataclass, replace
@@ -11326,6 +11536,54 @@ index 0000000000000000000000000000000000000000..c7b2688e2461dcf34f9533fb9d0e43a8
 +    distributed_indexer: bool = True
 +    prepare_in_parallel: bool = False
 +    reuse_attention_workspaces: bool = False
++
++
++def validate_c4_owners(configuration, parallel, *, group_rank=None, speculative_algorithm=None):
++    if configuration.distributed_indexer:
++        raise ValueError('Managed C4 requires the native indexer')
++    if configuration.storage_owner_count == 1:
++        return  # Existing rank-local path is checked by resolve_native_record_owner_count.
++    if (configuration.storage_owner_count != 4 or parallel.tp_size != 4
++            or parallel.attn_tp_size != 4 or parallel.attn_dp_size != 1
++            or parallel.dp_size != 1 or parallel.attn_cp_size != 1
++            or parallel.attn_dcp_size != 1 or parallel.pp_size != 1
++            or type(group_rank) is not int or not 0 <= group_rank < 4 or group_rank != parallel.attn_tp_rank
++            or group_rank != parallel.tp_rank
++            or tuple(configuration.managed_compression_ratios) != (4,)
++            or not configuration.native_record_writes_replicated
++            or configuration.native_selections_replicated
++            or speculative_algorithm is not None):
++        raise ValueError('Shared C4 requires ordinary target-only attention TP4 and four striped owners')
++
++
++def bind_c4_receiver(pool, configuration):
++    import os
++    from sglang.srt.runtime_context import get_disagg, get_memory, get_parallel
++    from ulacache.transfer.paged_c4 import PagedC4ReceiveWindow
++
++    disagg = get_disagg()
++    if disagg.disaggregation_mode == 'null':
++        return
++    if (disagg.disaggregation_mode != 'decode'
++            or configuration.storage_owner_count != 4
++            or disagg.disaggregation_transfer_backend != 'mooncake'
++            or disagg.disaggregation_decode_retraction_backup != 'recompute'
++            or disagg.disaggregation_decode_allocation_policy != 'early'
++            or disagg.disaggregation_decode_enable_radix_cache
++            or disagg.disaggregation_decode_host_receive_threshold != 1.0
++            or disagg.disaggregation_decode_enable_offload_kvcache
++            or disagg.disaggregation_enable_kv_checksum
++            or not get_memory().disable_radix_cache or get_memory().enable_unified_memory
++            or pool._unified_kv or pool.kv_layout.value != 'v4'
++            or pool.page_size != 256 or pool.index_pools.get(4) is None
++            or pool.kv_pools.get(128) is None or 128 not in pool.compression_ratios
++            or set(pool.compression_ratios).difference((0, 4, 128))
++            or len(pool.c4_kv_pool.kv_buffer) != tuple(pool.compression_ratios).count(4)):
++        raise ValueError('Paged C4 PD requires native V4 pools, early Mooncake TP4 and prefix recompute')
++    pool.pd_c4_window = pool.pd_receive_window = PagedC4ReceiveWindow(
++        pool.c4_kv_pool, get_parallel().attn_tp_rank, pool.full_size,
++        int(os.environ['ULACACHE_C4_RECEIVE_TOKENS']))
++    pool._ulacache_recompute_on_retract = True
 +
 +
 +def create_native_paged_pool_class(configuration: NativePagedPoolConfiguration, selection_producer_layers,
@@ -11452,6 +11710,17 @@ index 0000000000000000000000000000000000000000..c7b2688e2461dcf34f9533fb9d0e43a8
 +            self.native_paged_tiers = {}
 +            self._creating_compressed_tiers = False
 +            super().__init__(*args, **kwargs)
++            if 4 in configuration.managed_compression_ratios:
++                if self.native_paged_tiers.get(4) is None:
++                    raise ValueError('Managed C4 requires a separate paged KV tier')
++                bind_c4_receiver(self, configuration)
++
++        def get_contiguous_buf_infos(self):
++            native = super().get_contiguous_buf_infos()
++            window = getattr(self, 'pd_c4_window', None)
++            if window is not None:
++                return window.registration(native, self.c4_kv_pool.kv_buffer)
++            return native
 +
 +        def _init_compressed_pools(self, **kwargs):
 +            self._creating_compressed_tiers = True
@@ -11547,10 +11816,14 @@ index 0000000000000000000000000000000000000000..c7b2688e2461dcf34f9533fb9d0e43a8
 +                pool.cache_execution.register_full_pages(full_page_ids, prefer_device=prefer_device)
 +
 +        def release_native_full_pages(self, full_page_ids):
++            if hasattr(self, 'pd_c4_window'):
++                self.pd_c4_window.require_retired(full_page_ids)
 +            for pool in self.native_paged_tiers.values():
 +                pool.cache_execution.release_full_pages(full_page_ids)
 +
 +        def clear_native_full_records(self):
++            if hasattr(self, 'pd_c4_window'):
++                self.pd_c4_window.require_retired()
 +            for pool in self.native_paged_tiers.values():
 +                pool.cache_execution.clear_records()
 +
@@ -11558,6 +11831,8 @@ index 0000000000000000000000000000000000000000..c7b2688e2461dcf34f9533fb9d0e43a8
 +            raise NotImplementedError('Native paged relocation requires a logical-record move binding')
 +
 +        def close(self):
++            if hasattr(self, 'pd_c4_window'):
++                self.pd_c4_window.require_retired()
 +            for pool in self.native_paged_tiers.values():
 +                pool.memory_cache.close()
 +
@@ -11594,8 +11869,11 @@ index 0000000000000000000000000000000000000000..c7b2688e2461dcf34f9533fb9d0e43a8
 +                        or use_dsv4_q8kv8_sparse_prefill(kernel.dsv4_prefill_backend)
 +                        or get_memory().enable_hisparse):
 +                    raise ValueError('Managed C4 requires FlashMLA BF16 sparse prefill and exclusive KV ownership')
-+                if owners != 1 or bounded.distributed_indexer:
-+                    raise ValueError('Managed C4 requires rank-local attention and the native indexer')
++                import torch.distributed as distributed
++                from sglang.srt.runtime_context import get_spec
++                validate_c4_owners(bounded, get_parallel(),
++                    group_rank=distributed.get_rank(group) if group is not None else None,
++                    speculative_algorithm=get_spec().speculative_algorithm)
 +                if 4 not in self.model_config.compress_ratios:
 +                    raise ValueError('This paged configuration requires C4 model layers')
 +                if bounded.maximum_selected_records != self.model_config.hf_text_config.index_topk:
@@ -13707,10 +13985,10 @@ index 0000000000000000000000000000000000000000..3ca5a68b7d6a5cdf65268fd2e2e19a4a
 +    return len(pages)
 diff --git a/python/sglang/srt/ulacache/pd_record_adapter.py b/python/sglang/srt/ulacache/pd_record_adapter.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..aa4c133056ccf0e378a54bcc80517ac66b451338
+index 0000000000000000000000000000000000000000..702ff58f6520d1672421c7a81a8e84dff6289fcd
 --- /dev/null
 +++ b/python/sglang/srt/ulacache/pd_record_adapter.py
-@@ -0,0 +1,386 @@
+@@ -0,0 +1,399 @@
 +"""Native PD shared-Index bindings and bounded DPA CPU record reception.
 +
 +Attention, quantization, Mooncake transport and the native deferred-release
@@ -13749,6 +14027,7 @@ index 0000000000000000000000000000000000000000..aa4c133056ccf0e378a54bcc80517ac6
 +        return
 +    if options.tp_size == 4:
 +        receiver = options.disaggregation_mode == "decode"
++        paged = configuration is not None and configuration.adapter == "paged"
 +        if receiver and options.disaggregation_decode_retraction_backup != "recompute":
 +            raise NotImplementedError("TP4 owner PD requires explicit prefill recompute on retract")
 +        if (options.attn_dp_size != 1 or options.dp_size != 1 or options.attn_cp_size != 1
@@ -13757,9 +14036,21 @@ index 0000000000000000000000000000000000000000..aa4c133056ccf0e378a54bcc80517ac6
 +                or any(item.startswith(("--speculative-", "--draft-", "--enable-mtp")) for item in rest)
 +                or environment.get("ULACACHE_NATIVE_PD_LINEAR_MTP")
 +                or (configuration is None and receiver)
-+                or (configuration is not None and (not receiver or configuration.adapter != "native_tp"
++                or (configuration is not None and (not receiver or configuration.adapter not in ("native_tp", "paged")
 +                    or configuration.framework_release != "v0.5.22"))):
-+            raise NotImplementedError("TP4 PD requires native P and target-only native_tp D")
++            raise NotImplementedError("TP4 PD requires native P and target-only native_tp or paged D")
++        if paged:
++            # V4 uses the native two-vector Mooncake wire format. Do not
++            # install the DSA-specific sender, Index compaction or receiver.
++            tokens = int(environment.get("ULACACHE_C4_RECEIVE_TOKENS", "0"))
++            if (tuple(configuration.pool.managed_compression_ratios) != (4,)
++                    or configuration.pool.storage_owner_count != 4
++                    or configuration.pool.distributed_indexer
++                    or tokens <= 0 or tokens % 256
++                    or environment.get("SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE") != "1"
++                    or "--disaggregation-decode-enable-radix-cache" in rest):
++                raise ValueError("Paged TP4 PD requires C4, a page256 window and deferred release")
++            return
 +        required = {
 +            "ULACACHE_PD_CACHE_KIND": "ulacache" if receiver else "native",
 +            "ULACACHE_PD_ATTENTION_MODE": "tp",
