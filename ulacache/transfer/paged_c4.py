@@ -102,8 +102,14 @@ class PagedC4ReceiveWindow:
         sizes[:count] = [buf.nbytes for buf in self.buffers]
         return ptrs, sizes, widths
 
+    @staticmethod
+    def _room(request):
+        # A retract owns a new wire destination even while the client Req
+        # retains its original routing identity.
+        return getattr(request, "c4_rebootstrap_room", None) or request.req.bootstrap_room
+
     def reserve(self, request, logical_pages, tokens):
-        room = request.req.bootstrap_room
+        room = self._room(request)
         if (
             logical_pages.dtype != np.int32
             or logical_pages.ndim != 1
@@ -125,7 +131,7 @@ class PagedC4ReceiveWindow:
         return np.asarray(lease.pages, dtype=np.int32)
 
     def _transfer(self, request):
-        transfer = self.pending.get(request.req.bootstrap_room)
+        transfer = self.pending.get(self._room(request))
         if transfer is None or transfer.request is not request:
             raise ValueError("Stale C4 transfer")
         return transfer

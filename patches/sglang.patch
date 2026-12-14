@@ -547,7 +547,7 @@ index a6834df2c5fc4f0cb9e9bc7fc9d1bafb1c1dee69..a32bfd867564d3916737162887dcd038
  
  class CommonKVBootstrapServer(BaseKVBootstrapServer):
 diff --git a/python/sglang/srt/disaggregation/decode.py b/python/sglang/srt/disaggregation/decode.py
-index d6621f79959f6fdf10d0f122633ce0284001fc06..3fa4616d7ad20f2b87aa2223b798c2ff5b5a0144 100644
+index d6621f79959f6fdf10d0f122633ce0284001fc06..5606d9dd0d75f2367d859f67edca81799a125800 100644
 --- a/python/sglang/srt/disaggregation/decode.py
 +++ b/python/sglang/srt/disaggregation/decode.py
 @@ -22,6 +22,7 @@ from __future__ import annotations
@@ -558,7 +558,24 @@ index d6621f79959f6fdf10d0f122633ce0284001fc06..3fa4616d7ad20f2b87aa2223b798c2ff
  import time
  from collections import deque
  from concurrent.futures import Future
-@@ -443,6 +444,32 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+@@ -70,6 +71,7 @@ from sglang.srt.disaggregation.utils import (
+     poll_and_all_reduce_with_staging,
+     prepare_abort,
+     setup_state_kv_args,
++    transfer_room,
+ )
+ from sglang.srt.environ import envs
+ from sglang.srt.managers.schedule_batch import (
+@@ -363,6 +365,8 @@ class DecodeRequest:
+     hicache_load_consumer_index: int = -1
+     hicache_restore_status: HiCacheRestoreResult = HiCacheRestoreResult.PENDING
+ 
++    c4_rebootstrap_room: Optional[int] = None
++
+     @property
+     def seqlen(self) -> int:
+         return self.req.seqlen
+@@ -443,6 +447,32 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                  "(e.g. GQA, MHA). MLA models should not set this flag."
              )
          self.kv_manager = self._init_kv_manager()
@@ -591,7 +608,7 @@ index d6621f79959f6fdf10d0f122633ce0284001fc06..3fa4616d7ad20f2b87aa2223b798c2ff
          if self.enable_staging:
              self.transfer_queue._init_staging_handler(self.kv_manager)
  
-@@ -482,14 +509,36 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+@@ -482,14 +512,36 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
              or self.token_to_kv_pool_allocator.prealloc_fits_assumes_reclaim()
          )
  
@@ -630,7 +647,7 @@ index d6621f79959f6fdf10d0f122633ce0284001fc06..3fa4616d7ad20f2b87aa2223b798c2ff
              - retractable_tokens,
          )
  
-@@ -557,10 +606,19 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+@@ -557,10 +609,19 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
          return seq_len - window_start
  
      def _swa_retractable_len(self, req: Req) -> int:
@@ -650,7 +667,7 @@ index d6621f79959f6fdf10d0f122633ce0284001fc06..3fa4616d7ad20f2b87aa2223b798c2ff
      def _prealloc_kv_lens(self, req: Req) -> Tuple[int, int]:
          allocated_kv_len = self._pre_alloc_fill_len(req)
          if self._uses_swa_tail_prealloc():
-@@ -574,11 +632,12 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+@@ -574,11 +635,12 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
              # Match the allocator, which charges whole pages for both pools.
              full_len = ceil_align(full_len, page_size)
              swa_len = ceil_align(swa_len, page_size)
@@ -665,7 +682,7 @@ index d6621f79959f6fdf10d0f122633ce0284001fc06..3fa4616d7ad20f2b87aa2223b798c2ff
              swa_len + swa_reserved,
          )
  
-@@ -738,6 +797,13 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+@@ -738,6 +800,13 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
  
          kv_args.ib_device = get_disagg().disaggregation_ib_device
          kv_args.gpu_id = get_device().gpu_id
@@ -679,7 +696,7 @@ index d6621f79959f6fdf10d0f122633ce0284001fc06..3fa4616d7ad20f2b87aa2223b798c2ff
          kv_manager_class = get_kv_class(self.transfer_backend, KVClassType.MANAGER)
          kv_manager = kv_manager_class(
              kv_args,
-@@ -800,7 +866,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+@@ -800,7 +869,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
          if not is_retracted and not is_rebootstrap and is_unadmitted_reject(req):
              self.scheduler.retire_unadmitted_request(req)
              return
@@ -691,7 +708,73 @@ index d6621f79959f6fdf10d0f122633ce0284001fc06..3fa4616d7ad20f2b87aa2223b798c2ff
              if req.output_ids:
                  req.pd_rebootstrap_forced_output_id = req.output_ids.pop()
              req.pd_rebootstrap_in_progress = True
-@@ -965,6 +1034,19 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+@@ -872,6 +944,36 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+ 
+         return None
+ 
++    def _new_c4_rebootstrap_room(self, client_room: int) -> int:
++        # Early Success can precede both the P worker's and the scheduler's
++        # cleanup. Never reuse a previous destination on a subsequent retract.
++        # Seed one monotonic sequence per attention TP group. Both metadata
++        # and the model's room tensor must accept the ID (positive int64).
++        if not hasattr(self, "_c4_room_counter"):
++            self._c4_room_counter = secrets.randbits(62)
++        while True:
++            room = self._c4_room_counter + 1
++            # A rank may still be draining an older client transfer. All ranks
++            # must skip the same occupied keys before opening any receiver.
++            busy = (
++                room == client_room
++                or room in self.kv_manager.request_status
++                or room in self.kv_manager._deferred_abort_ack_tracker
++            )
++            # Agree on both extrema and the busy bit in one CPU collective.
++            # Different seeds converge above the largest proposal on the
++            # first retry. Subsequent retracts normally take one vote.
++            vote = torch.tensor([room, -room, busy], dtype=torch.int64, device="cpu")
++            torch.distributed.all_reduce(
++                vote, op=torch.distributed.ReduceOp.MAX, group=self.gloo_group
++            )
++            high, neg_low, any_busy = vote.tolist()
++            if high == (1 << 63) - 1:
++                raise OverflowError("C4 rebootstrap room space exhausted")
++            self._c4_room_counter = high
++            if high == -neg_low and not any_busy:
++                return high
++
+     def _create_receiver_and_enqueue(
+         self, req: Req, is_rebootstrap: bool = False
+     ) -> DecodeRequest:
+@@ -879,15 +981,26 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+             TransferBackend.FAKE if _is_fake_transfer(req) else self.transfer_backend
+         )
+         kv_receiver_class = get_kv_class(backend, KVClassType.RECEIVER)
++        c4_room = None
++        if (
++            is_rebootstrap
++            and backend == TransferBackend.MOONCAKE
++            and getattr(self.token_to_kv_pool, "pd_c4_window", None) is not None
++            and not self.kv_manager.defer_decode_allocation
++        ):
++            c4_room = self._new_c4_rebootstrap_room(req.bootstrap_room)
+ 
+         kv_receiver = kv_receiver_class(
+             mgr=self.kv_manager,
+             bootstrap_addr=_bootstrap_addr(req),
+-            bootstrap_room=req.bootstrap_room,
++            bootstrap_room=c4_room or req.bootstrap_room,
+         )
+ 
+         decode_req = DecodeRequest(
+-            req=req, kv_receiver=kv_receiver, is_rebootstrap=is_rebootstrap
++            req=req,
++            kv_receiver=kv_receiver,
++            is_rebootstrap=is_rebootstrap,
++            c4_rebootstrap_room=c4_room,
+         )
+         self.queue.append(decode_req)
+         return decode_req
+@@ -965,6 +1078,19 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                          f"Request {req.rid} requires too many SWA KV tokens for "
                          f"decode preallocation: {swa_required} > {swa_capacity}"
                      )
@@ -711,7 +794,7 @@ index d6621f79959f6fdf10d0f122633ce0284001fc06..3fa4616d7ad20f2b87aa2223b798c2ff
          if message is not None:
              logger.error(message)
              prepare_abort(req, message, status_code=HTTPStatus.BAD_REQUEST)
-@@ -978,6 +1060,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+@@ -978,6 +1104,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
              self.add(req, is_retracted=is_retracted)
  
      def release_memory_occupation(self):
@@ -721,7 +804,7 @@ index d6621f79959f6fdf10d0f122633ce0284001fc06..3fa4616d7ad20f2b87aa2223b798c2ff
          self._cancel_prefill_dp_rank_queries()
          self.queue.clear()
          for req in self.retracted_queue:
-@@ -1087,9 +1172,12 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+@@ -1087,9 +1216,13 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
          # A fake transfer has no prefill; its receiver completes once metadata is sent.
          if _is_fake_transfer(decode_req.req):
              return
@@ -731,13 +814,14 @@ index d6621f79959f6fdf10d0f122633ce0284001fc06..3fa4616d7ad20f2b87aa2223b798c2ff
 +        receiver = decode_req.kv_receiver
 +        payload = decode_req.req.build_rebootstrap_payload()
 +        if getattr(decode_req, "c4_window", None) is not None:
++            payload["bootstrap_room"] = transfer_room(decode_req)
 +            # Only the internal HTTP request gets a per-attempt suffix.
 +            payload["rid"] += f"-c4-{receiver.c4_recompute_attempt:016x}"
 +        self.kv_manager.submit_prefill_recompute(receiver, payload)
  
      def _update_handshake_waiters(
          self,
-@@ -1527,23 +1615,54 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+@@ -1527,23 +1660,54 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
              if uses_swa_tail_prealloc:
                  _, swa_required = self._prealloc_required_tokens(decode_req.req)
                  _, swa_len = self._prealloc_kv_lens(decode_req.req)
@@ -798,7 +882,7 @@ index d6621f79959f6fdf10d0f122633ce0284001fc06..3fa4616d7ad20f2b87aa2223b798c2ff
                  if prefix_match is not None and prefix_match.l1_prefix_len > 0:
                      self.tree_cache.unlock(decode_req.req.lock)
                      decode_req.req.lock = None
-@@ -1573,6 +1692,18 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+@@ -1573,6 +1737,18 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                      failed_reqs.append(decode_req)
                      indices_to_remove.add(i)
                      continue
@@ -817,7 +901,7 @@ index d6621f79959f6fdf10d0f122633ce0284001fc06..3fa4616d7ad20f2b87aa2223b798c2ff
              dst_kv_indices = self._pre_alloc(
                  decode_req.req,
                  prefix_indices,
-@@ -1791,6 +1922,23 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+@@ -1791,6 +1967,23 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
          )
          assert decode_req.metadata_buffer_index is not None
          page_indices = self._transfer_page_indices(decode_req, kv_indices, page_size)
@@ -841,7 +925,16 @@ index d6621f79959f6fdf10d0f122633ce0284001fc06..3fa4616d7ad20f2b87aa2223b798c2ff
          if (
              metadata_kwargs.get("destination") != KVTransferDestination.HOST
              and self.transfer_queue.enable_staging
-@@ -1812,7 +1960,30 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+@@ -1800,7 +1993,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+             # Register before send_metadata, which triggers the STAGING_REQ
+             # prefetch (dropped for an unregistered room); tiny race, correct order.
+             self.transfer_queue.staging_handler.register_decode_req(
+-                decode_req.req.bootstrap_room, decode_req
++                transfer_room(decode_req), decode_req
+             )
+         decode_req.kv_receiver.send_metadata(
+             page_indices,
+@@ -1812,7 +2005,30 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
              decode_req.is_rebootstrap
              and get_disagg().disaggregation_decode_allocation_policy == "early"
          ):
@@ -873,7 +966,7 @@ index d6621f79959f6fdf10d0f122633ce0284001fc06..3fa4616d7ad20f2b87aa2223b798c2ff
          self._num_published_destinations += 1
          decode_req.req.time_stats.set_decode_transfer_queue_entry_time()
  
-@@ -2082,9 +2253,12 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+@@ -2082,9 +2298,12 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
              and len(self.scheduler.running_batch.reqs) > 0
          ):
              need_swa_space_for_single_req = max(
@@ -889,7 +982,20 @@ index d6621f79959f6fdf10d0f122633ce0284001fc06..3fa4616d7ad20f2b87aa2223b798c2ff
                  for x in self.scheduler.running_batch.reqs
              )
  
-@@ -2577,6 +2751,20 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
+@@ -2531,11 +2750,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
+ 
+         # Validate bootstrap_room to detect context corruption
+         actual_room = output_bootstrap_room[0].item()
+-        expected_room = (
+-            decode_req.req.bootstrap_room
+-            if decode_req.req.bootstrap_room is not None
+-            else 0
+-        )
++        expected_room = transfer_room(decode_req) or 0
+ 
+         if _is_fake_transfer(decode_req.req):
+             pass
+@@ -2577,6 +2792,20 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
              decode_req.kv_receiver = None
              return
  
@@ -910,7 +1016,7 @@ index d6621f79959f6fdf10d0f122633ce0284001fc06..3fa4616d7ad20f2b87aa2223b798c2ff
          self._commit_hicache_local_restore_to_req(decode_req)
  
          # Case 3: Success - commit the transfer
-@@ -2711,6 +2899,11 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
+@@ -2711,6 +2940,11 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
          kv_manager._staging_handler = self.staging_handler
  
      def _release_request(self, decode_req: DecodeRequest) -> None:
@@ -922,7 +1028,17 @@ index d6621f79959f6fdf10d0f122633ce0284001fc06..3fa4616d7ad20f2b87aa2223b798c2ff
          if self.enable_host_receive:
              discard_kv_cache_backup(decode_req.req, self.tree_cache, "host_pool")
              if decode_req.host_staged:
-@@ -2794,7 +2987,10 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
+@@ -2756,7 +2990,8 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
+                 self._abort_failed_transfer(decode_req)
+                 error_message = (
+                     f"Decode transfer failed for request rank={self.tp_rank} "
+-                    f"{decode_req.req.rid=} {decode_req.req.bootstrap_room=}"
++                    f"{decode_req.req.rid=} {decode_req.req.bootstrap_room=} "
++                    f"transfer_room={transfer_room(decode_req)}"
+                 )
+                 is_propagated = False
+                 failure_reason = "KV transfer failed"
+@@ -2794,7 +3029,10 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                      self.enable_deferred_kv_release
                      and decode_req.kv_receiver.kv_mgr.enable_deferred_decode_kv_release
                  )
@@ -934,7 +1050,7 @@ index d6621f79959f6fdf10d0f122633ce0284001fc06..3fa4616d7ad20f2b87aa2223b798c2ff
                      # A failure decode did not initiate (prefill fault, transport
                      # error, hicache restore failure) can still have sibling-rank
                      # writes in flight toward these pages. force_arm: a partial
-@@ -2835,7 +3031,8 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
+@@ -2835,7 +3073,8 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                          decode_req
                      ):
                          continue
@@ -944,7 +1060,30 @@ index d6621f79959f6fdf10d0f122633ce0284001fc06..3fa4616d7ad20f2b87aa2223b798c2ff
                  indices_to_remove.add(i)
                  # Check if request was aborted due to corruption
                  if isinstance(decode_req.req.finished_reason, FINISH_ABORT):
-@@ -2938,21 +3135,26 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
+@@ -2868,11 +3107,9 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
+                 # Held for deferred release; metadata buffer freed at resolve time.
+                 continue
+             if self.enable_staging and self.staging_handler.is_staging_room(
+-                self.queue[i].req.bootstrap_room
++                transfer_room(self.queue[i])
+             ):
+-                self.staging_handler.unregister_decode_req(
+-                    self.queue[i].req.bootstrap_room
+-                )
++                self.staging_handler.unregister_decode_req(transfer_room(self.queue[i]))
+             idx = self.queue[i].metadata_buffer_index
+             assert idx != -1
+             # Reset so the next owner sees actual_room == 0 ("not yet written")
+@@ -2907,7 +3144,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
+         )
+ 
+     def _do_release(self, decode_req: DecodeRequest, idx: int) -> None:
+-        room = decode_req.req.bootstrap_room
++        room = transfer_room(decode_req)
+         if self.enable_staging and self.staging_handler.is_staging_room(room):
+             self.staging_handler.unregister_decode_req(room)
+         # release pre-allocated kv cache, but don't insert into the tree since it's failed
+@@ -2938,21 +3175,26 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
          """Release drained transfers; device destinations may also time out."""
          if not self._deferred_releases:
              return
@@ -962,7 +1101,7 @@ index d6621f79959f6fdf10d0f122633ce0284001fc06..3fa4616d7ad20f2b87aa2223b798c2ff
 +            if getattr(req, "c4_window", None) is not None:
 +                receiver = req.kv_receiver
 +                drained = receiver.kv_mgr.is_abort_release_safe(
-+                    req.req.bootstrap_room, acks
++                    transfer_room(req), acks
 +                )
 +                if not drained:
 +                    receiver.retry_deferred_abort(now)
@@ -980,18 +1119,20 @@ index d6621f79959f6fdf10d0f122633ce0284001fc06..3fa4616d7ad20f2b87aa2223b798c2ff
          still_held = []
          to_release = []
          for (
-@@ -2963,7 +3165,9 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
+@@ -2962,8 +3204,10 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
+             idx,
              required_acks,
          ) in self._deferred_releases:
-             room = decode_req.req.bootstrap_room
+-            room = decode_req.req.bootstrap_room
 -            if self.enable_host_receive and decode_req.host_staged:
++            room = transfer_room(decode_req)
 +            if (self.enable_host_receive and decode_req.host_staged) or getattr(
 +                decode_req, "c4_window", None
 +            ) is not None:
                  if next(host_ready):
                      to_release.append((decode_req, start_time, idx, room, True))
                  else:
-@@ -3004,6 +3208,10 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
+@@ -3004,6 +3248,10 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
  
      def release_memory_occupation(self):
          """Clean up in-flight transfers before releasing GPU memory."""
@@ -1327,10 +1468,22 @@ index 27414f266cedf6adbc77be8e5a39f0804657ab38..55c9a04f651669d35a83d025a3ee321c
                  # Transport notification is best effort; local ownership must
                  # still be released or the next idle invariant check will fail.
 diff --git a/python/sglang/srt/disaggregation/utils.py b/python/sglang/srt/disaggregation/utils.py
-index 4869439a7c4e1c62146c8c4b777dd326eacb8e8c..f4aeeae2c4e9cc3c3ec4a8aec14bdd3044115163 100644
+index 4869439a7c4e1c62146c8c4b777dd326eacb8e8c..1019259097d7359f103dd48217e62ef68db4355e 100644
 --- a/python/sglang/srt/disaggregation/utils.py
 +++ b/python/sglang/srt/disaggregation/utils.py
-@@ -255,7 +255,17 @@ def _apply_metadata_gate(polls, decode_reqs, metadata_buffers) -> None:
+@@ -241,6 +241,11 @@ def _is_fake_transfer(req: Req) -> bool:
+     )
+ 
+ 
++def transfer_room(decode_req) -> int:
++    """The wire key belongs to a transfer. Routing still uses the client room."""
++    return getattr(decode_req, "c4_rebootstrap_room", None) or decode_req.req.bootstrap_room
++
++
+ def _apply_metadata_gate(polls, decode_reqs, metadata_buffers) -> None:
+     """Downgrade Success → Transferring for requests whose metadata hasn't landed.
+ 
+@@ -255,7 +260,17 @@ def _apply_metadata_gate(polls, decode_reqs, metadata_buffers) -> None:
              actual_room = metadata_buffers.bootstrap_room[
                  decode_req.metadata_buffer_index, 0
              ].item()
@@ -1342,7 +1495,7 @@ index 4869439a7c4e1c62146c8c4b777dd326eacb8e8c..f4aeeae2c4e9cc3c3ec4a8aec14bdd30
 +            # The deferred release queue checks those events again for drain.
 +            if c4 is not None and (
 +                c4.publication_failed(decode_req)
-+                or (actual_room and actual_room != decode_req.req.bootstrap_room)
++                or (actual_room and actual_room != transfer_room(decode_req))
 +            ):
 +                polls[i] = int(KVPoll.Failed)
 +            elif actual_room == 0 or (c4 is not None and not c4.publication_ready(decode_req)):

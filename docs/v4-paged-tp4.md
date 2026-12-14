@@ -258,8 +258,20 @@ This is end-to-end throughput. Report standalone and PD separately.
   frees native pages, reissues committed token IDs to P, republishes KV and
   replays the held output token exactly once. Inputs that cannot be restored
   from IDs or a grown prefix beyond staging capacity use the retryable abort.
-* During C4 rebootstrap with `early` allocation, D performs one CPU MIN vote
-  across the attention TP group after sending the destinations. Only when all
+* With `early` allocation, P can report success while the transfer worker
+  and scheduler still need to clear the previous sender. Before opening a
+  C4 rebootstrap receiver, D selects a new positive signed 64-bit room on
+  the attention TP CPU group. A MAX reduction checks the highest and lowest
+  proposals and whether any rank has a conflict. The first proposals seed
+  the group counter independently of the model RNG. Ranks retry above the
+  highest proposal on disagreement or conflict. Normally subsequent retracts
+  need one vote. First transfers retain the router room and take no room vote.
+  The original request keeps its RID and routing room. The internal POST,
+  Mooncake destination, receive lease, publication receipt, metadata checks
+  and drain ACKs all use the new room. The committed prefix and boundary
+  token replay are unchanged.
+* D performs the existing CPU MIN vote across the attention TP group after
+  sending the C4 rebootstrap destinations. Only when all
   four sends succeed does the leader post the recompute request to P. A failed
   send still goes through transfer cleanup. If cancellation already sent an
   untagged ABORT, cleanup arms one generation and sends a tagged ABORT.
@@ -272,8 +284,8 @@ This is end-to-end throughput. Report standalone and PD separately.
   reason. Bootstrap and in-flight queues still poll to terminal status.
 * The HTTP worker checks receiver ownership and status immediately before
   sending. The same check discards errors after cancellation or success.
-  A POST already in flight can still arrive after ABORT. To distinguish it
-  from a later retry in the same room, the C4 vote shares a random positive
+  A POST already in flight can still arrive after ABORT. To reject the
+  cancelled attempt on P, the C4 publication vote shares a random positive
   63-bit attempt ID (zero vetoes dispatch). Only the internal recompute RID
   gets a `-c4-<hex>` suffix. A generation-tagged ABORT for that attempt
   includes an optional eight-byte final frame. ACK generations, destination
@@ -313,6 +325,13 @@ cancellations, including one outstanding write. A blocked executor tests
 cancellation before POST and after dispatch. The test delivers stale requests
 and duplicate ABORTs after room reuse. It also exercises a saturated local
 ZMQ socket on one D rank with four pending releases.
+
+For success followed by two consecutive retracts, the test runs the real
+Mooncake transfer worker, Prefill scheduler and bootstrap queue with simulated
+data movement. It covers cleanup before the next registration, registration
+before cleanup, HTTP arrival before cleanup, and delayed cleanup only on rank 3.
+It checks the TP group skips a room even when just one rank holds a pending
+ACK or an active transfer.
 For the upstream transport and lifecycle tests, install SGLang's test
 dependencies and run the following from the same checkout.
 

@@ -722,11 +722,239 @@ def _check_early_rebootstrap(rank, queue, decode):
         receiver.abort()
         drain()
         check_clean()
+        _check_success_rebootstrap(
+            rank, queue, decode, pre, prefill, manager, post, executor
+        )
     finally:
         prefill._stopped = True
         incoming.put(None)
         prefill._worker_threads[0].join(5)
         assert not prefill._worker_threads[0].is_alive()
+
+
+def _check_success_rebootstrap(
+    rank, queue, decode, pre, prefill, manager, post, executor
+):
+    """Run consecutive transfers under the four P/D scheduling orderings."""
+    from collections import defaultdict
+    from queue import SimpleQueue
+
+    from sglang.srt.disaggregation import prefill as pf
+    from sglang.srt.disaggregation.base.conn import KVPoll
+    from sglang.srt.disaggregation.common import conn
+    from sglang.srt.disaggregation.common.utils import TransferKVChunk
+    from scripts.validation.tests.test_v4_paged_tp4 import request
+
+    window = pre.token_to_kv_pool.pd_c4_window
+    rooms = queue.metadata_buffers.bootstrap_room
+    manager.get_session_id = lambda: "decode:7000"
+    pre.transfer_backend = pf.TransferBackend.MOONCAKE
+    pre.queue = []
+    pre.pending_reqs = []
+    pre._check_if_req_exceed_kv_capacity = Mock(return_value=False)
+    pre._resolve_prefill_dp_rank = Mock(return_value=None)
+    prefill.enable_staging = False
+    prefill._staging_outstanding = defaultdict(int)
+    prefill.session_lock = Lock()
+    prefill.failed_sessions = set()
+    prefill.state_layout_rejections = {}
+    prefill.kv_args = NS(kv_data_ptrs=[1])
+    prefill.kv_item_lens_sum = prefill.state_item_lens_sum = 1
+    prefill.decode_kv_args_table = {
+        "decode:7000": NS(
+            requires_dcp_relayout=False,
+            requires_direct_kv=False,
+            dst_kv_ptrs=[1],
+            dst_kv_layer_ids=[0],
+            dst_kv_item_len=16,
+            dst_attn_tp_size=4,
+            dst_aux_ptrs=[2],
+        )
+    }
+    prefill._get_dsa_cache_transfer_skip_flags = lambda reg: (False, False)
+    prefill.send_kvcache = Mock(return_value=0)
+    prefill.bootstrap_port = 8998
+    prefill.send_kv_status_message = lambda **kw: manager.apply_prefill_status(
+        bootstrap_room=kw["bootstrap_room"], status=kw["status"], prefill_rank=rank
+    )
+
+    def send_aux(peer, *_):
+        rooms[0, 0] = peer.room
+        return 0
+
+    prefill.send_aux = send_aux
+    indices = Mock()
+    indices.alloc.return_value = 1
+    scheduler = Mock(
+        attn_tp_cpu_group=dist.group.WORLD,
+        attn_cp_cpu_group=dist.group.WORLD,
+        req_to_metadata_buffer_idx_allocator=indices,
+        token_to_kv_pool_allocator=NS(page_size=256),
+    )
+    bootstrap = pf.PrefillBootstrapQueue.__new__(pf.PrefillBootstrapQueue)
+    bootstrap.scheduler = scheduler
+    bootstrap.scheduler_stage_metrics = None
+    bootstrap.pp_size = 1
+    bootstrap.queue = []
+    bootstrap.req_to_metadata_buffer_idx_allocator = indices
+    bootstrap.max_total_num_tokens = 131072
+    bootstrap.kv_manager = prefill
+    bootstrap.bootstrap_port = 8998
+    bootstrap.transfer_backend = pre.transfer_backend
+
+    def publish(req, replay):
+        executor.reset_mock()
+        pre.add(req, is_retracted=replay)
+        entry = pre.pending_reqs.pop()
+        assert pre.queue.pop() is entry and entry.is_rebootstrap == replay
+        receiver = entry.kv_receiver
+        room = receiver.bootstrap_room
+        receiver.bootstrap_infos = [dict(is_dummy=False)]
+        receiver.required_dst_info_num = 1
+        receiver._connect_to_bootstrap_server = lambda _: (
+            NS(send_multipart=post),
+            Lock(),
+        )
+        manager.required_prefill_response_num_table[room] = 1
+        manager.update_status(room, KVPoll.WaitingForInput)
+        req.build_rebootstrap_payload = lambda: {
+            "rid": req.rid,
+            "bootstrap_room": req.bootstrap_room,
+        }
+        ids = torch.arange(256, 256 + len(req.origin_input_ids) + len(req.output_ids))
+        pre._send_kv_metadata(entry, ids, 256)
+        queue.add(entry)
+        if not replay:
+            executor.submit.assert_not_called()
+            return dict(rid=req.rid, bootstrap_room=req.bootstrap_room)
+        args = [executor.submit.call_args.args[-1] if rank == 0 else None]
+        dist.broadcast_object_list(args, src=0)
+        assert args[0]["bootstrap_room"] == room
+        assert room in window.pending and room in prefill.transfer_infos
+        return args[0]
+
+    def intake(payload, tokens):
+        req = request(payload["bootstrap_room"]).req
+        req.rid = payload["rid"]
+        req.bootstrap_host = "127.0.0.1"
+        req.disagg_prefill_dp_rank = 0
+        req.origin_input_ids = range(tokens)
+        req.metadata_buffer_index = -1
+        req.sampling_params = NS()
+        req.to_finish = None
+        req.cache_request_handle = None
+        req.return_routed_experts = False
+        req.time_stats.compute_and_observe_kv_transfer_metrics.return_value = {}
+        bootstrap.add(req, 1)
+        assert bootstrap.pop_bootstrapped() == [req]
+        assert not bootstrap.queue
+        return req
+
+    def transfer(source, req):
+        work = SimpleQueue()
+        pages = source.disagg_kv_sender.num_kv_indices
+        work.put(
+            TransferKVChunk(
+                source.bootstrap_room,
+                np.arange(pages, dtype=np.int32),
+                slice(0, pages),
+                True,
+                source.metadata_buffer_index,
+                None,
+            )
+        )
+        work.put(None)
+        prefill.transfer_worker(work, Mock())
+        assert len(prefill.send_kvcache.call_args.args[3]) == pages
+        assert source.disagg_kv_sender.poll() == KVPoll.Success
+        assert queue.pop_transferred() == []
+        assert queue.pop_transferred() == [req]
+        assert not window.pending and window.available_records == 131072
+
+    def retire(source, delay=False):
+        scheduler.disagg_prefill_inflight_queue = [source]
+        original = source.disagg_kv_sender.clear
+        if delay:
+            source.disagg_kv_sender.clear = Mock()
+        process = (
+            pf.SchedulerDisaggregationPrefillMixin.process_disagg_prefill_inflight_queue
+        )
+        assert process(scheduler) == [source]
+        return original if delay else lambda: None
+
+    with (
+        patch.object(pf, "release_kv_cache"),
+        patch.object(pf, "should_force_retry", return_value=False),
+        patch.object(conn, "get_parallel", return_value=NS(num_dp_ranks=1)),
+        patch.object(
+            decode,
+            "get_disagg",
+            return_value=NS(
+                disaggregation_decode_allocation_policy="early",
+                disaggregation_decode_retraction_backup="recompute",
+            ),
+        ),
+    ):
+        for origin, order in enumerate(("before", "metadata", "http", "rank3"), 101):
+            req = request(origin).req
+            req.bootstrap_host, req.bootstrap_port = "127.0.0.1", 8998
+            req.origin_input_ids = range(32768)
+            req.output_ids = []
+            req.to_finish = None
+            source = intake(publish(req, False), len(req.origin_input_ids))
+            assert source.bootstrap_room == origin
+            transfer(source, req)
+            assert req.output_ids == [42]
+            # Replay the last emitted token twice, first without and then
+            # with another committed output in the prefix.
+            seen = {origin}
+            for step in range(2):
+                if order == "before":
+                    retire(source)
+                elif order == "rank3":
+                    clear = retire(source, delay=rank == 3)
+                req.output_ids.append(80 + step)
+                expected = list(req.output_ids)
+                payload = publish(req, True)
+                assert req.output_ids == expected[:-1]
+                assert req.pd_rebootstrap_forced_output_id == expected[-1]
+                if order == "metadata":
+                    retire(source)
+                elif order == "rank3":
+                    clear()
+                next_source = intake(
+                    payload, len(req.origin_input_ids) + len(req.output_ids)
+                )
+                if order == "http":
+                    retire(source)
+                room = next_source.bootstrap_room
+                assert room not in seen and 0 < room < 2**63
+                seen.add(room)
+                assert req.rid == str(origin) and req.bootstrap_room == origin
+                assert prefill.request_status[room] == KVPoll.WaitingForInput
+                assert room in prefill.transfer_infos
+                transfer(next_source, req)
+                assert req.output_ids == expected
+                assert req.pd_rebootstrap_forced_output_id is None
+                source = next_source
+            retire(source)
+            assert not prefill.transfer_infos and not prefill.request_status
+            assert not prefill._early_sender_rooms and not prefill.failure_records
+            assert (
+                not manager.request_status and not manager._deferred_abort_ack_tracker
+            )
+        assert prefill.send_kvcache.call_count == indices.free.call_count == 12
+
+        # Only rank 3 still holds an ACK tracker for the next candidate.
+        # Also rule out the original client room and a live rank-1 receiver.
+        blocked = pre._c4_room_counter + 1
+        if rank == 3:
+            manager.register_deferred_abort_room(blocked)
+        if rank == 1:
+            manager.request_status[blocked + 1] = KVPoll.Bootstrapping
+        assert pre._new_c4_rebootstrap_room(blocked + 2) == blocked + 3
+        manager.clear_deferred_abort_state(blocked)
+        manager.request_status.pop(blocked + 1, None)
 
 
 def test_c4_failure_is_collective(tmp_path, monkeypatch):

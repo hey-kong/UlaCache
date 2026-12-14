@@ -334,6 +334,8 @@ def test_profile_tp4_and_pd_guards(srt):
 def test_recompute_wire_boundary_and_publication(srt, async_copy, monkeypatch):
     decode = srt / "disaggregation/decode.py"
     receiver = request(19)
+    receiver.c4_rebootstrap_room = 107
+    room = methods(decode.with_name("utils.py"), None, "transfer_room")
     writer = Mock()
     window = make_window(pages=2, writer=writer)
     queue = type(
@@ -350,6 +352,7 @@ def test_recompute_wire_boundary_and_publication(srt, async_copy, monkeypatch):
             "_rebootstrap_prefill_len",
             "_submit_prefill_recompute",
             secrets=secrets,
+            **room,
             _is_fake_transfer=lambda req: False,
             get_disagg=lambda: NS(
                 disaggregation_decode_retraction_backup="recompute",
@@ -426,6 +429,7 @@ def test_recompute_wire_boundary_and_publication(srt, async_copy, monkeypatch):
     assert args[0].tolist() == [0, 1] and args[2] is states
     assert kwargs["device_kv_indices"].tolist() == [3, 1]
     payload = queue.kv_manager.submit_prefill_recompute.call_args.args[1]
+    assert payload["bootstrap_room"] == 107 and req.bootstrap_room == 19
     assert payload["rid"] == f"{req.rid}-c4-{attempt:016x}"
     assert payload["input_ids"] == list(range(254)) + [701, 702, 703]
     assert payload["sampling_params"]["max_new_tokens"] == 1
@@ -438,12 +442,13 @@ def test_recompute_wire_boundary_and_publication(srt, async_copy, monkeypatch):
         "_commit_transfer_to_req",
         _is_fake_transfer=lambda req: False,
         FINISH_ABORT=RuntimeError,
+        **room,
     )["_commit_transfer_to_req"]
     buf = (
         torch.tensor([999]),
         torch.zeros(7, dtype=torch.int64),
         *([None] * 11),
-        torch.tensor([19]),
+        torch.tensor([107]),
     )
     transfer = NS(
         scheduler=NS(kv_checksum_computer=None),
@@ -466,9 +471,10 @@ def test_recompute_wire_boundary_and_publication(srt, async_copy, monkeypatch):
             None,
             "_apply_metadata_gate",
             KVPoll=poll,
+            **room,
             _is_fake_transfer=lambda _: False,
         )["_apply_metadata_gate"]
-        metadata = NS(bootstrap_room=torch.tensor([[19]]))
+        metadata = NS(bootstrap_room=torch.tensor([[107]]))
         receiver.metadata_buffer_index = 0
         states = [poll.Success]
         gate(states, [receiver], metadata)
@@ -477,7 +483,7 @@ def test_recompute_wire_boundary_and_publication(srt, async_copy, monkeypatch):
         states = [poll.Success]
         gate(states, [receiver], metadata)
         assert states == [poll.Success]
-        gate(states, [receiver], NS(bootstrap_room=torch.tensor([[99]])))
+        gate(states, [receiver], NS(bootstrap_room=torch.tensor([[19]])))
         assert states == [poll.Failed]
         event.synchronize.assert_not_called()
     else:
@@ -494,6 +500,7 @@ def test_recompute_wire_boundary_and_publication(srt, async_copy, monkeypatch):
 def test_abort_waits_for_remote_and_all_tp_ranks(srt, monkeypatch):
     window = make_window(pages=1)
     entry = request(14)
+    entry.c4_rebootstrap_room = 217
     entry.c4_window = window
     entry.metadata_buffer_index = 0
     entry.kv_receiver.bootstrap_infos = [object()]
@@ -517,6 +524,7 @@ def test_abort_waits_for_remote_and_all_tp_ranks(srt, monkeypatch):
             "_release_request",
             "release_memory_occupation",
             release_kv_cache=release,
+            **methods(srt / "disaggregation/utils.py", None, "transfer_room"),
         ),
     )()
     q.enable_host_receive = q.enable_staging = False
@@ -524,7 +532,7 @@ def test_abort_waits_for_remote_and_all_tp_ranks(srt, monkeypatch):
     q.deferred_kv_release_timeout = -1
     q.queue = []
     q._deferred_releases = []
-    q.metadata_buffers = NS(bootstrap_room=[14])
+    q.metadata_buffers = NS(bootstrap_room=[217])
     q.req_to_metadata_buffer_idx_allocator = Mock()
     q._observe_deferred_kv_release = Mock()
     q._defer_release(entry)
@@ -544,7 +552,7 @@ def test_abort_waits_for_remote_and_all_tp_ranks(srt, monkeypatch):
         assert window.available_records == 0 and not released
     peer_ready = True
     event = Mock()
-    window.pending[14].completion = event
+    window.pending[217].completion = event
     event.query.return_value = False
     q.resolve_deferred_releases()
     assert not released
@@ -555,7 +563,9 @@ def test_abort_waits_for_remote_and_all_tp_ranks(srt, monkeypatch):
     assert window.available_records == 256 and released == [entry.req]
     assert q.metadata_buffers.bootstrap_room == [0]
     q.req_to_metadata_buffer_idx_allocator.free.assert_called_once_with(0)
-    mgr.clear_deferred_abort_state.assert_called_once_with(14)
+    mgr.is_abort_release_safe.assert_called_with(217, 1)
+    mgr.clear_deferred_abort_state.assert_called_once_with(217)
+    assert entry.req.bootstrap_room == 14
 
 
 @pytest.mark.parametrize(
