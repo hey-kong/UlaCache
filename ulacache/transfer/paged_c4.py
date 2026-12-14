@@ -18,12 +18,14 @@ from .receive_window import ReceivePageAllocator, ReceivePageLease
 logger = logging.getLogger(__name__)
 
 
-@dataclass(frozen=True)
+@dataclass
 class _Transfer:
     lease: ReceivePageLease
     request: object
     logical_pages: tuple[int, ...]
     tokens: int
+    completion: torch.cuda.Event | None = None
+    failed: bool = False
 
 
 class PagedC4ReceiveWindow:
@@ -133,18 +135,35 @@ class PagedC4ReceiveWindow:
         ):
             raise RuntimeError("C4 transfer still owns native pages")
 
+    def publication_ready(self, request):
+        event = self._transfer(request).completion
+        return event is None or event.query()
+
     def retire(self, request, *, transport_quiesced):
         transfer = self._transfer(request)
+        if transport_quiesced is True and not self.publication_ready(request):
+            # Exceptional cancellation/drain can bypass the normal TP poll.
+            # Wait for this lease's last local writer before releasing either pool.
+            transfer.completion.synchronize()
         self.pages.release(transfer.lease, transport_quiesced=transport_quiesced)
         self._busy.difference_update(transfer.logical_pages)
         del self.pending[transfer.lease.key]
 
-    def publish(self, request):
-        """Run on the scheduler stream after all senders and the room gate agree."""
-        transfer = self._transfer(request)
+    def _record_completion(self):
+        if self.device.type != "cuda":
+            return None
+        return torch.cuda.current_stream(self.device).record_event()
+
+    def _write_stripe(self, transfer):
         rows = self.records_per_page
         valid = transfer.tokens // 4
-        written = 0
+        # Avoid a blocking CPU-to-device tensor construction between DMA runs.
+        page_ids = torch.tensor(
+            transfer.logical_pages,
+            dtype=torch.long,
+            device="cpu",
+            pin_memory=self.device.type == "cuda",
+        ).to(self.device, non_blocking=True)
         for start in range(0, len(transfer.logical_pages), self.chunk_pages):
             stop = min(start + self.chunk_pages, len(transfer.logical_pages))
             count = min(valid - start * rows, (stop - start) * rows)
@@ -153,12 +172,9 @@ class PagedC4ReceiveWindow:
             # The owner writer maps global IDs to its local directory. Select
             # only our stripe here, preserving source page offsets across gaps.
             offsets = torch.arange(self.rank, count, self.degree, device=self.device)
-            logical = torch.tensor(
-                transfer.logical_pages[start:stop], device=self.device
-            )
+            logical = page_ids[start:stop]
             ids = (logical[offsets // rows] * rows + offsets % rows).int()
             sources = offsets + rows
-            written += ids.numel()
             pages = transfer.lease.pages[start:stop]
             # Coalesce contiguous DMA runs. A cancellation can leave gaps.
             runs = []
@@ -176,8 +192,27 @@ class PagedC4ReceiveWindow:
                 for dst, src in runs:
                     self.scratch[dst].copy_(buffer[src], non_blocking=True)
                 self.cache.write_native_paged_records(layer, ids, self.scratch, sources)
-        if self.device.type == "cuda":
-            torch.cuda.current_stream(self.device).synchronize()
+
+    def publish(self, request) -> bool:
+        """Enqueue once after the room gate. Finish after TP agrees on readiness."""
+        transfer = self._transfer(request)
+        if transfer.failed:
+            raise RuntimeError("Cannot republish an incomplete C4 stripe")
+        if transfer.completion is None:
+            try:
+                self._write_stripe(transfer)
+            except Exception:
+                # A later layer can fail after DMA for earlier layers was queued.
+                transfer.failed = True
+                raise
+            finally:
+                transfer.completion = self._record_completion()
+            if transfer.completion is not None:
+                # Always defer CUDA, even when this rank has already finished.
+                return False
+        elif not self.publication_ready(request):
+            return False
+        written = len(range(self.rank, transfer.tokens // 4, self.degree))
         self.retire(request, transport_quiesced=True)
         if self.audit is not None:
             event = dict(
@@ -202,3 +237,4 @@ class PagedC4ReceiveWindow:
             written,
             len(self.buffers),
         )
+        return True

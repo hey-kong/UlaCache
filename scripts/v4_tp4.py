@@ -26,6 +26,7 @@ def parse(argv=None):
     )
     parser.add_argument("--p-port", type=int, default=31000)
     parser.add_argument("--d-port", type=int, default=32000)
+    parser.add_argument("--request-timeout-secs", type=int, default=86400)
     parser.add_argument("--bootstrap", type=int, default=8998)
     parser.add_argument("--ib", default=os.getenv("IB_DEVICE"))
     parser.add_argument(
@@ -60,11 +61,15 @@ def launch(args):
     role = args.role
     cmd = [sys.executable, "-m"]
     if role == "router":
+        if args.request_timeout_secs <= 0:
+            raise ValueError("Router request timeout must be positive")
         return (
             cmd
             + [
                 "sglang_router.launch_router",
                 "--pd-disaggregation",
+                "--request-timeout-secs",
+                str(args.request_timeout_secs),
                 "--prefill",
                 f"http://{args.host}:{args.p_port}",
                 str(args.bootstrap),
@@ -185,6 +190,9 @@ def launch(args):
         "--max-prefill-tokens",
         str(args.chunk),
         "--enable-metrics",
+        "--stream-interval",
+        "1",
+        "--incremental-streaming-output",
         "--disable-radix-cache",
         "--disable-overlap-schedule",
         "--cuda-graph-backend-decode",
@@ -196,6 +204,10 @@ def launch(args):
     if graph:
         cmd += ["--cuda-graph-max-bs-decode", str(padded)]
     if role in ("prefill", "receiver"):
+        # P starts the bootstrap clock even while waiting for a free D slot.
+        for phase, seconds in (("WAITING", 7200), ("BOOTSTRAP", 21600)):
+            key = f"SGLANG_DISAGGREGATION_{phase}_TIMEOUT"
+            env[key] = os.environ.get(key, str(seconds))
         env["SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE"] = "1"
         cmd += [
             "--disaggregation-mode",

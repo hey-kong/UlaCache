@@ -39,6 +39,7 @@ def main():
                 == 1
             )
             assert raw.kv_cache_dtype == "fp8_e4m3" and raw.page_size == 256
+            assert raw.stream_interval == 1 and raw.incremental_streaming_output
             assert raw.speculative_algorithm is None
             assert raw.dsv4_prefill_backend == "flashmla_sparse"
             graph = role != "prefill" and not eager
@@ -66,6 +67,7 @@ def main():
     assert raw.pd_disaggregation and raw.prefill_urls == [
         ("http://127.0.0.1:31000", 8998)
     ]
+    assert raw.request_timeout_secs == 86400
     print("PD router parsed")
 
 

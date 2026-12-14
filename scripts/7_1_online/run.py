@@ -225,7 +225,7 @@ def summarize(records, elapsed_seconds):
 
 def valid_route(meta, plan, rank, *, allow_absent=False):
     dp, tp = plan.get("attention_dp"), plan.get("attention_tp")
-    if type(dp) is not int or type(tp) is not int or (dp, tp) not in ((1, 8), (8, 1)):
+    if type(dp) is not int or type(tp) is not int or (dp, tp) not in ((1, 4), (1, 8), (8, 1)):
         return False
     if type(rank) is not int or not 0 <= rank < dp:
         return False

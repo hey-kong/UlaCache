@@ -17,9 +17,10 @@ integrated morphsparse branch this is the `UlaCache/` subdirectory. Point
 ```bash
 export MODEL_PATH=/path/to/DeepSeek-V4-Flash-0731
 export IB_DEVICE=mlx5_0  # replace with local HCA(s)
+export SGLANG_DISAGGREGATION_WAITING_TIMEOUT=7200
+export SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT=21600
 python scripts/validation/check_v4_cli.py
 python scripts/v4_tp4.py receiver --dry-run
-python scripts/validation/glm53_h20.py dataset --input 4096 --count 4 --stagger > prompts.jsonl
 ```
 
 For the performance run, use separate shells with these exports. Wait for the
@@ -31,11 +32,44 @@ The default client URL is http://127.0.0.1:30000. Pass `--url` to bench if neede
 ```bash
 python scripts/v4_tp4.py prefill --gpus 0,1,2,3 --max-running-requests 16
 python scripts/v4_tp4.py receiver --gpus 4,5,6,7 --max-running-requests 16
-python scripts/v4_tp4.py router
-
-python scripts/validation/glm53_h20.py dataset --input 32768 --count 256 > load.jsonl
-python scripts/validation/glm53_h20.py bench --dataset load.jsonl --batch 256 --rounds 1 --output 8192 --warmup 16 > load.json
+python scripts/v4_tp4.py router --request-timeout-secs 86400
 ```
+
+P starts its bootstrap timer before D has a free request slot. Both workers
+default to the exported timeouts above and honor explicit overrides. Check
+these values, the client timeout and any external proxy limits when queues
+are long. Timeouts never authorize early reuse of an in-flight destination.
+
+## Streaming ShareGPT measurement
+
+Use the same checkpoint tokenizer and ShareGPT JSON array on the client.
+Prepare the token IDs once and reuse the file across all baselines. The
+builder shuffles conversations with the given seed, joins the turns with
+newlines and tokenizes each conversation without extra special tokens.
+It slices the resulting token stream at fixed lengths without wrapping or
+padding. The prompts can cross conversation boundaries. If a previous
+experiment already saved JSONL rows containing unique `key` and `input_ids`
+fields, use that file directly to preserve its sampling protocol.
+
+```bash
+python scripts/validation/v4_sharegpt.py dataset --sharegpt /path/to/ShareGPT.json \
+  --dataset load.jsonl --seed 0 --input 32768 --count 256
+python scripts/validation/v4_sharegpt.py bench --dataset load.jsonl \
+  --input 32768 --output 8192 --count 256 --concurrency 256 \
+  --warmup 16 --report auto-16.json
+```
+
+The client reuses the online experiment's SSE decoder, greedy generation,
+token checks and latency statistics. The launcher sets incremental output
+and stream interval 1. For a cumulative server pass
+`--stream-output-mode cumulative`. The client checks the server's
+`prompt_tokens`, completion count, output IDs, length finish and absence
+of speculative activity. A failed run produces no aggregate report.
+Compare dataset SHA-256 and per-request output hashes before comparing
+timings. The report gives client TTFT to the first token-bearing response
+and TPOT as the first-to-last token span divided by output count minus one.
+Both are in seconds. Bursts can contain several tokens. Use the mean and
+percentiles together with total retractions and actual output TPS.
 
 The one warmup request generates 16 tokens outside the timed interval.
 The client then submits 256 concurrent requests, with 2,097,152 expected
@@ -48,7 +82,42 @@ time, retractions, queue and running counts, GPU high-water marks and both
 capacity log lines per D rank. Do not infer steady-state decode TPS from
 the end-to-end timing.
 
+## Manual capacity sweep
+
+Keep the original automatic policy as a control. For the 64-request
+case, 64 × (32768 + 8192) is 2,621,440 full tokens. The following examples
+hold global usable history at 2,623,232 and vary the GPU share. This small
+margin does not guarantee that all 64 requests fit scheduler reservations.
+Use these as experiments only when the machine passes preflight.
+
+| Run | Device tokens per owner | Host tokens per owner |
+|---|---:|---:|
+| A | 525568 | 130304 |
+| B | 590080 | 65792 |
+| C | 655616 | 256 |
+
+For each row restart D with the corresponding token counts. Keep P at 64,
+restart the router and rerun the streaming command with a new report path.
+Also run D at 64 with both overrides omitted. Keep the receive window, graph
+mode, prompts and timeouts identical. For example, run C uses
+
+```bash
+python scripts/v4_tp4.py receiver --gpus 4,5,6,7 --max-running-requests 64 \
+  --device-tokens-per-owner 655616 --host-tokens-per-owner 256
+```
+
+Native extend allocation prefers host slots. A larger host tier can increase
+promotion traffic. Measure this on device before drawing conclusions about
+hit rate. SGLang's cached prompt count includes the PD handoff and does not
+measure C4 residency hits.
+
 ## Correctness and recovery
+
+Use the existing synthetic client for small token and rebootstrap checks.
+
+```bash
+python scripts/validation/glm53_h20.py dataset --input 4096 --count 4 --stagger > prompts.jsonl
+```
 
 The dataset, bench and churn subcommands of the existing HTTP client accept
 arbitrary token IDs. Its GLM-specific tracing and offline KV snapshots are
@@ -127,8 +196,11 @@ This is end-to-end throughput. Report standalone and PD separately.
   workspace after the last reader retires.
 * `--dry-run` prints the launch command. Capacity preflight runs on the
   workers after weights load and before KV allocation. It takes the minimum
-  post-weight SGLang budget across four ranks and the minimum of host and
-  cgroup availability less the host reserve, shared across four D ranks.
+  post-weight SGLang budget and the minimum per-rank HiCache host budget.
+  SGLang subtracts its 10 GiB reserve from host/cgroup availability before
+  dividing by four. With 16 GiB available, cache plus ingress must fit
+  1,610,612,736 bytes per rank. Both allocations book against the same
+  snapshot. Leave room for changes in system memory after profiling.
   `--hbm-budget-gib` (per rank) and `--host-budget-gib` (all four pinned
   pools including ingress) can lower these limits. Check locked-memory
   limits and leave space for P, the router and other host processes.
@@ -162,7 +234,11 @@ This is end-to-end throughput. Report standalone and PD separately.
 * `--receive-tokens` sets full-token staging capacity per D rank. It defaults
   to one page-rounded full context, independent of the client and server
   concurrency. This permits four 32K transfers or one 128K rebootstrap at a
-  time. Pages circulate after publication or confirmed drain.
+  time. Each D rank still copies the complete C4 pages. After the final
+  owner write, a CUDA event on the scheduler stream gates the next TP
+  readiness poll. The queue holds metadata and pages until every rank
+  reports completion. Failed transfers must also drain remote writers.
+  A cancellation that bypasses the normal poll may wait for its own event.
   Each layer needs `receive_tokens / 256 * 37440` pinned bytes per rank.
   Decode capacity and SWA headroom are accounted separately. A shortfall of
   free staging pages waits. An impossible prompt is rejected. Retraction
@@ -180,6 +256,6 @@ This is end-to-end throughput. Report standalone and PD separately.
 export HISPARSE_NATIVE_SOURCE_ROOT="$SG"
 python scripts/validation/apply_patch.py --check --sglang-root "$SG"
 python scripts/validation/check.py --sglang-root "$SG"
-python -m pytest -q scripts/validation/tests/test_v4_paged_tp4.py
+python -m pytest -q scripts/validation/tests/test_v4_paged_tp4.py scripts/validation/tests/test_v4_sharegpt.py
 python -m pytest -q
 ```

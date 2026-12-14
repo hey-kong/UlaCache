@@ -328,7 +328,8 @@ def test_profile_tp4_and_pd_guards(srt):
             CLI["launch"](CLI["parse"](["receiver", *bad]))
 
 
-def test_recompute_wire_boundary_and_publication(srt):
+@pytest.mark.parametrize("async_copy", [False, True])
+def test_recompute_wire_boundary_and_publication(srt, async_copy):
     decode = srt / "disaggregation/decode.py"
     receiver = request(19)
     writer = Mock()
@@ -434,6 +435,35 @@ def test_recompute_wire_boundary_and_publication(srt):
         spec_algorithm=NS(is_none=lambda: True),
         _commit_hicache_local_restore_to_req=Mock(),
     )
+    if async_copy:
+        event = Mock()
+        event.query.return_value = False
+        window._record_completion = Mock(return_value=event)
+        assert commit(transfer, receiver) is False
+        assert req.output_ids == [701, 702, 703]
+        assert window.available_records == 0
+        with pytest.raises(RuntimeError):
+            window.require_retired()
+        poll = NS(Success=4, Transferring=3, Failed=0)
+        gate = methods(
+            srt / "disaggregation/utils.py",
+            None,
+            "_apply_metadata_gate",
+            KVPoll=poll,
+            _is_fake_transfer=lambda _: False,
+        )["_apply_metadata_gate"]
+        metadata = NS(bootstrap_room=torch.tensor([[19]]))
+        receiver.metadata_buffer_index = 0
+        states = [poll.Success]
+        gate(states, [receiver], metadata)
+        assert states == [poll.Transferring]
+        event.query.return_value = True
+        states = [poll.Success]
+        gate(states, [receiver], metadata)
+        assert states == [poll.Success]
+        gate(states, [receiver], NS(bootstrap_room=torch.tensor([[99]])))
+        assert states == [poll.Failed]
+        event.synchronize.assert_not_called()
     commit(transfer, receiver)
     assert (
         req.output_ids == [701, 702, 703, 704]
@@ -495,8 +525,15 @@ def test_abort_waits_for_remote_and_all_tp_ranks(srt, monkeypatch):
         q.resolve_deferred_releases()
         assert window.available_records == 0 and not released
     peer_ready = True
+    event = Mock()
+    window.pending[14].completion = event
+    event.query.return_value = False
+    q.resolve_deferred_releases()
+    assert not released
+    event.query.return_value = True
     q.resolve_deferred_releases()
     q.resolve_deferred_releases()
+    event.synchronize.assert_not_called()
     assert window.available_records == 256 and released == [entry.req]
     assert q.metadata_buffers.bootstrap_room == [0]
     q.req_to_metadata_buffer_idx_allocator.free.assert_called_once_with(0)
@@ -733,15 +770,18 @@ def test_paged_server_batch_is_independent_of_ingress(requests):
         CLI["launch"](CLI["parse"](argv + ["--receive-tokens", "130816"]))
 
 
-def test_profile_uses_limiting_rank_and_binds_native_history(srt, monkeypatch):
-    import ulacache.storage.buffers as buffers
+@pytest.mark.parametrize("hbm", [12, 14, 16])
+def test_profile_uses_limiting_rank_and_binds_native_history(srt, monkeypatch, hbm):
+    from contextvars import ContextVar
+    from contextlib import contextmanager
+    from sglang.srt.ulacache.native_paged_pool import bind_c4_receiver
     from sglang.srt.ulacache.model_configuration import load_model_configuration
     from sglang.srt.ulacache.native_cache_admission import (
         install_native_paged_admission,
     )
 
     class Native:
-        requested_max_running_requests_per_worker = 37
+        requested_max_running_requests_per_worker = 64
         swa_cap_tokens = 16384
         _unified = is_speculative = False
         c4_shrink_factor = 1
@@ -754,7 +794,7 @@ def test_profile_uses_limiting_rank_and_binds_native_history(srt, monkeypatch):
             pass
 
         def num_layers(self, ratio):
-            return 20
+            return 21
 
         def _get_paged_kv_bytes_per_token(self, ratio):
             return PAGE_BYTES / 64
@@ -775,7 +815,7 @@ def test_profile_uses_limiting_rank_and_binds_native_history(srt, monkeypatch):
             return n
 
     graph = NS(
-        decode=NS(backend="full", bs=[4, 16, 44]), prefill=NS(backend="disabled")
+        decode=NS(backend="full", bs=[4, 16, 68]), prefill=NS(backend="disabled")
     )
     parallel = NS(attn_tp_group=NS(cpu_group=object()), attn_tp_size=4, attn_tp_rank=0)
     schedule = NS(
@@ -797,11 +837,22 @@ def test_profile_uses_limiting_rank_and_binds_native_history(srt, monkeypatch):
         "sglang.srt.model_executor.pool_configurator",
         NS(DSV4PoolConfigurator=Native),
     )
-    monkeypatch.setattr(
-        buffers,
-        "validate_host_allocation_headroom",
-        lambda _: dict(available_bytes=80 << 30, reserve_bytes=8 << 30),
+    snapshot = Mock(return_value=16 << 30)
+    base = NS(
+        **methods(
+            srt / "mem_cache/pool_host/base.py",
+            None,
+            "host_memory_budget_bytes",
+            "host_memory_budget_scope",
+            contextmanager=contextmanager,
+            _host_memory_budget=ContextVar("host", default=None),
+            available_host_memory_bytes=snapshot,
+            HICACHE_HOST_MEMORY_RESERVE_BYTES=10 << 30,
+            ranks_per_host=lambda: 4,
+        ),
+        ranks_per_host=lambda: 4,
     )
+    monkeypatch.setitem(sys.modules, "sglang.srt.mem_cache.pool_host.base", base)
     monkeypatch.setattr(torch.distributed, "get_world_size", lambda _: 4)
 
     def reduce(t, op, group):
@@ -809,8 +860,8 @@ def test_profile_uses_limiting_rank_and_binds_native_history(srt, monkeypatch):
             op == torch.distributed.ReduceOp.MIN
             and group is parallel.attn_tp_group.cpu_group
         )
-        assert t.tolist() == [21 << 30, 18 << 30]
-        t[0] = 16 << 30
+        assert t.tolist() == [21 << 30, (16 - 10) * 2**30 // 4]
+        t[0] = hbm << 30
 
     monkeypatch.setattr(torch.distributed, "all_reduce", reduce)
     for key in os.environ.copy():
@@ -823,9 +874,73 @@ def test_profile_uses_limiting_rank_and_binds_native_history(srt, monkeypatch):
     native = Native(builder)
     n = native.calculate_pool_sizes(22 << 30, 256)
     bound = builder._ulacache_paged_configuration
-    assert bound.maximum_padded_query_count == 44
+    assert bound.maximum_padded_query_count == 68
     assert bound.maximum_write_record_count == 8192
-    assert bound.allocation_plan.memory_budget.device_bytes == 16 << 30
+    plan = bound.allocation_plan
+    assert plan.memory_budget.device_bytes == hbm << 30
+    assert plan.memory_budget.host_bytes == 1610612736
+    ingress = 21 * 512 * PAGE_BYTES
+    cache = 21 * (bound.host_full_token_capacity // 256) * PAGE_BYTES
+    assert (
+        cache + ingress == plan.memory_usage.host_bytes <= plan.memory_budget.host_bytes
+    )
+    # Run the actual allocator against the same snapshot without pinning RAM.
+    allocate = methods(
+        srt / "mem_cache/flowkv_host_pool.py",
+        "FlowKVHostRecordPool",
+        "__init__",
+        host_memory_budget_bytes=base.host_memory_budget_bytes,
+        alloc_with_host_register=Mock(),
+        make_kernel_ptr_table=Mock(),
+        HostTensorAllocator=Mock(),
+    )["__init__"]
+    rc = sys.modules["sglang.srt.runtime_context"]
+    rc.get_disagg = lambda: NS(
+        disaggregation_mode="decode",
+        disaggregation_transfer_backend="mooncake",
+        disaggregation_decode_retraction_backup="recompute",
+        disaggregation_decode_allocation_policy="early",
+        disaggregation_decode_enable_radix_cache=False,
+        disaggregation_decode_host_receive_threshold=1.0,
+        disaggregation_decode_enable_offload_kvcache=False,
+        disaggregation_enable_kv_checksum=False,
+    )
+    rc.get_memory = lambda: NS(disable_radix_cache=True, enable_unified_memory=False)
+    tier = NS(
+        kv_buffer=[None] * 21,
+        bytes_per_page_padded=PAGE_BYTES,
+        native_binding=NS(model_layer_indices=range(21)),
+    )
+    pool = NS(
+        c4_kv_pool=tier,
+        full_size=n,
+        page_size=256,
+        _unified_kv=False,
+        kv_layout=NS(value="v4"),
+        index_pools={4: 1},
+        kv_pools={128: 1},
+        compression_ratios=(4,) * 21 + (128,),
+    )
+    monkeypatch.setattr("ulacache.transfer.paged_c4.PagedC4ReceiveWindow", Mock())
+    with base.host_memory_budget_scope(plan.memory_budget.host_bytes):
+        allocate(
+            NS(),
+            layers=21,
+            slots=bound.host_full_token_capacity // 256,
+            row_bytes=PAGE_BYTES,
+            device="cpu",
+        )
+        bind_c4_receiver(pool, bound)
+        assert (
+            base.host_memory_budget_bytes()
+            == plan.memory_budget.host_bytes - cache - ingress
+        )
+    snapshot.assert_called_once_with(allow_cgroup_fallback=False)
+    with (
+        base.host_memory_budget_scope(ingress - 1),
+        pytest.raises(ValueError, match="ingress"),
+    ):
+        bind_c4_receiver(pool, bound)
     assert n == bound.allocation_plan.usable_history_token_capacity(256)
     assert native.calculate_pool_sizes_from_max_tokens(n, 256) == n
     with pytest.raises(ValueError, match="resize"):
@@ -885,3 +1000,57 @@ def test_replay_publishes_live_count_before_peer_reads(srt):
         with pytest.raises(ValueError, match="padded"):
             publish_c4_replay(cache, n, p, 40)
     assert active.item() == 37
+
+
+def test_cancel_during_c4_copy_fences_only_its_event():
+    window = make_window(pages=1, writer=Mock())
+    req = request(71)
+    event = Mock()
+    event.query.return_value = False
+    window._record_completion = Mock(return_value=event)
+    logical = np.array([1], np.int32)
+    window.reserve(req, logical, 254)
+    assert not window.publish(req)
+    assert not window.publish(req)
+    assert window.cache.write_native_paged_records.call_count == 2
+    with pytest.raises(RuntimeError):
+        window.retire(req, transport_quiesced=False)
+    event.synchronize.assert_not_called()
+    assert window.available_records == 0
+    window.retire(req, transport_quiesced=True)
+    event.synchronize.assert_called_once()
+    next_req = request(71)
+    window.reserve(next_req, logical, 254)
+    with pytest.raises(ValueError, match="Stale"):
+        window.publication_ready(req)
+    window.retire(next_req, transport_quiesced=True)
+
+
+def test_pd_timeouts_are_configurable(monkeypatch):
+    for phase, default in [("BOOTSTRAP", "21600"), ("WAITING", "7200")]:
+        name = f"SGLANG_DISAGGREGATION_{phase}_TIMEOUT"
+        monkeypatch.delenv(name, raising=False)
+        for role in ("prefill", "receiver"):
+            assert CLI["launch"](CLI["parse"]([role]))[1][name] == default
+        monkeypatch.setenv(name, "1234")
+        assert CLI["launch"](CLI["parse"](["receiver"]))[1][name] == "1234"
+    cmd, _ = CLI["launch"](CLI["parse"](["router", "--request-timeout-secs", "54321"]))
+    assert cmd[cmd.index("--request-timeout-secs") + 1] == "54321"
+
+
+def test_failed_c4_writer_holds_pages_until_its_event():
+    writer = Mock(side_effect=[None, RuntimeError("layer write failed")])
+    window = make_window(pages=1, writer=writer)
+    req = request(72)
+    event = Mock()
+    event.query.return_value = False
+    window._record_completion = Mock(return_value=event)
+    window.reserve(req, np.array([1], np.int32), 256)
+    with pytest.raises(RuntimeError, match="layer write failed"):
+        window.publish(req)
+    assert window.available_records == 0 and not window.publication_ready(req)
+    with pytest.raises(RuntimeError, match="republish"):
+        window.publish(req)
+    window.retire(req, transport_quiesced=True)
+    event.synchronize.assert_called_once()
+    assert window.available_records == 256

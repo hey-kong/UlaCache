@@ -336,7 +336,7 @@ index a6834df2c5fc4f0cb9e9bc7fc9d1bafb1c1dee69..c736795193001e23b310d7cb29b56ce3
              info.attn_tp_size != 1 or info.attn_cp_size != 1 or info.pp_size != 1
          ):
 diff --git a/python/sglang/srt/disaggregation/decode.py b/python/sglang/srt/disaggregation/decode.py
-index d6621f79959f6fdf10d0f122633ce0284001fc06..58cdcf70f2abaecddca1365452f6424c33d002e3 100644
+index d6621f79959f6fdf10d0f122633ce0284001fc06..8b9e83767cd80e8d579ce9f615f8c65809f8f6b4 100644
 --- a/python/sglang/srt/disaggregation/decode.py
 +++ b/python/sglang/srt/disaggregation/decode.py
 @@ -443,6 +443,32 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
@@ -622,7 +622,7 @@ index d6621f79959f6fdf10d0f122633ce0284001fc06..58cdcf70f2abaecddca1365452f6424c
                  for x in self.scheduler.running_batch.reqs
              )
  
-@@ -2577,6 +2724,14 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
+@@ -2577,6 +2724,16 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
              decode_req.kv_receiver = None
              return
  
@@ -632,12 +632,14 @@ index d6621f79959f6fdf10d0f122633ce0284001fc06..58cdcf70f2abaecddca1365452f6424c
 +                decode_req.kv_receiver.clear()
 +                decode_req.kv_receiver = None
 +                return
-+            c4.publish(decode_req)
++            if not c4.publish(decode_req):
++                # Keep metadata, logical pages and room until the next TP poll.
++                return False
 +            decode_req.c4_window = None
          self._commit_hicache_local_restore_to_req(decode_req)
  
          # Case 3: Success - commit the transfer
-@@ -2711,6 +2866,11 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
+@@ -2711,6 +2868,11 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
          kv_manager._staging_handler = self.staging_handler
  
      def _release_request(self, decode_req: DecodeRequest) -> None:
@@ -649,7 +651,17 @@ index d6621f79959f6fdf10d0f122633ce0284001fc06..58cdcf70f2abaecddca1365452f6424c
          if self.enable_host_receive:
              discard_kv_cache_backup(decode_req.req, self.tree_cache, "host_pool")
              if decode_req.host_staged:
-@@ -2940,9 +3100,14 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
+@@ -2835,7 +2997,8 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
+                         decode_req
+                     ):
+                         continue
+-                self._commit_transfer_to_req(decode_req)
++                if self._commit_transfer_to_req(decode_req) is False:
++                    continue
+                 indices_to_remove.add(i)
+                 # Check if request was aborted due to corruption
+                 if isinstance(decode_req.req.finished_reason, FINISH_ABORT):
+@@ -2940,9 +3103,15 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
              return
          host_ready = torch.tensor(
              [
@@ -657,7 +669,8 @@ index d6621f79959f6fdf10d0f122633ce0284001fc06..58cdcf70f2abaecddca1365452f6424c
 -                for req, _, _, _, _ in self._deferred_releases
 -                if self.enable_host_receive and req.host_staged
 +                (
-+                    req.kv_receiver.kv_mgr.is_abort_release_safe(req.req.bootstrap_room, acks)
++                    (req.kv_receiver.kv_mgr.is_abort_release_safe(req.req.bootstrap_room, acks)
++                     and req.c4_window.publication_ready(req))
 +                    if getattr(req, "c4_window", None) is not None
 +                    else req.kv_receiver.is_abort_release_safe()
 +                )
@@ -667,7 +680,7 @@ index d6621f79959f6fdf10d0f122633ce0284001fc06..58cdcf70f2abaecddca1365452f6424c
              ],
              dtype=torch.int32,
          )
-@@ -2963,7 +3128,9 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
+@@ -2963,7 +3132,9 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
              required_acks,
          ) in self._deferred_releases:
              room = decode_req.req.bootstrap_room
@@ -678,7 +691,7 @@ index d6621f79959f6fdf10d0f122633ce0284001fc06..58cdcf70f2abaecddca1365452f6424c
                  if next(host_ready):
                      to_release.append((decode_req, start_time, idx, room, True))
                  else:
-@@ -3004,6 +3171,10 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
+@@ -3004,6 +3175,10 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
  
      def release_memory_occupation(self):
          """Clean up in-flight transfers before releasing GPU memory."""
@@ -810,6 +823,24 @@ index 04714abf249ee3f03d97f888bd1c7eb890a8acad..5b2939a96bb1a3a92ff07398819a9663
                          ]
                      )
              except zmq.ZMQError:
+diff --git a/python/sglang/srt/disaggregation/utils.py b/python/sglang/srt/disaggregation/utils.py
+index 4869439a7c4e1c62146c8c4b777dd326eacb8e8c..5f5b512212008f1826a97ebdd1475e9b905a52b0 100644
+--- a/python/sglang/srt/disaggregation/utils.py
++++ b/python/sglang/srt/disaggregation/utils.py
+@@ -255,7 +255,12 @@ def _apply_metadata_gate(polls, decode_reqs, metadata_buffers) -> None:
+             actual_room = metadata_buffers.bootstrap_room[
+                 decode_req.metadata_buffer_index, 0
+             ].item()
+-            if actual_room == 0:
++            # Use the existing TP MIN for C4 event completion. A locally
++            # completed copy must not release its pages ahead of its peers.
++            c4 = getattr(decode_req, "c4_window", None)
++            if c4 is not None and actual_room and actual_room != decode_req.req.bootstrap_room:
++                polls[i] = int(KVPoll.Failed)
++            elif actual_room == 0 or (c4 is not None and not c4.publication_ready(decode_req)):
+                 polls[i] = int(KVPoll.Transferring)
+ 
+ 
 diff --git a/python/sglang/srt/distributed/device_communicators/flash_ag_index.py b/python/sglang/srt/distributed/device_communicators/flash_ag_index.py
 new file mode 100644
 index 0000000000000000000000000000000000000000..ae78a31c6653f26108973536ee5fa9f918776a7e
@@ -9584,10 +9615,10 @@ index 0000000000000000000000000000000000000000..fcb0f0479bb11186edca3b0cceb572d6
 +    return _owner_binding
 diff --git a/python/sglang/srt/ulacache/native_cache_admission.py b/python/sglang/srt/ulacache/native_cache_admission.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..69dbbafc828ebdb7d2cea4a1aaa7c7307dd02ac9
+index 0000000000000000000000000000000000000000..bb82cf8b2a8dbaf89fe3d114fd1421803c640253
 --- /dev/null
 +++ b/python/sglang/srt/ulacache/native_cache_admission.py
-@@ -0,0 +1,259 @@
+@@ -0,0 +1,265 @@
 +"""Bind one logical history namespace to the original native pool sizing APIs."""
 +
 +
@@ -9673,7 +9704,7 @@ index 0000000000000000000000000000000000000000..69dbbafc828ebdb7d2cea4a1aaa7c730
 +    import torch
 +    import torch.distributed as dist
 +    from sglang.srt.runtime_context import get_exec, get_parallel, get_schedule
-+    from ulacache.storage.buffers import validate_host_allocation_headroom
++    from sglang.srt.mem_cache.pool_host.base import host_memory_budget_bytes, ranks_per_host
 +    from ulacache.storage.capacity import CacheMemoryBudget
 +    from ulacache.storage.v4_capacity import C4Capacity, align
 +
@@ -9694,10 +9725,16 @@ index 0000000000000000000000000000000000000000..69dbbafc828ebdb7d2cea4a1aaa7c730
 +
 +    # SGLang has already subtracted model allocations and mem-fraction-static
 +    # slack. Never let an operator override increase this post-load budget.
-+    host = validate_host_allocation_headroom(0)
-+    host_free = host['available_bytes'] - host['reserve_bytes']
++    owners = configuration.storage_owner_count
++    if ranks_per_host() != owners:
++        raise ValueError('C4 TP4 requires all four owners on one host')
++    # HiCache already deducts its host reserve and divides by ranks per host.
++    host_free = host_memory_budget_bytes(auto_size=setting('HOST_TOKENS') is None)
++    host_cap = setting('HOST_BYTES')
++    if host_cap is not None:
++        host_free = min(host_free, host_cap // owners)
 +    budgets = torch.tensor([min(available_bytes, setting('HBM_BYTES', available_bytes)),
-+        min(host_free, setting('HOST_BYTES', host_free)) // 4], dtype=torch.int64, device='cpu')
++        host_free], dtype=torch.int64, device='cpu')
 +    dist.all_reduce(budgets, op=dist.ReduceOp.MIN, group=group)
 +    budget = CacheMemoryBudget(*budgets.tolist())
 +    capture = graph.decode.backend == 'full'
@@ -11611,10 +11648,10 @@ index 0000000000000000000000000000000000000000..8dd4ac5801e20375f681105935af9752
 +    runpy.run_module('sglang.launch_server', run_name='__main__')
 diff --git a/python/sglang/srt/ulacache/native_paged_pool.py b/python/sglang/srt/ulacache/native_paged_pool.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..b1fd84e09981f780cb157fc152ceeb7416ec6d91
+index 0000000000000000000000000000000000000000..f3e6f9a92d42f8e793d0b5b7ab53b0aeff0485d6
 --- /dev/null
 +++ b/python/sglang/srt/ulacache/native_paged_pool.py
-@@ -0,0 +1,421 @@
+@@ -0,0 +1,435 @@
 +"""Bind native compressed MLA pools to independent paged cache handles."""
 +
 +from dataclasses import dataclass, replace
@@ -11697,9 +11734,17 @@ index 0000000000000000000000000000000000000000..b1fd84e09981f780cb157fc152ceeb74
 +            or set(pool.compression_ratios).difference((0, 4, 128))
 +            or len(pool.c4_kv_pool.kv_buffer) != tuple(pool.compression_ratios).count(4)):
 +        raise ValueError('Paged C4 PD requires native V4 pools, early Mooncake TP4 and prefix recompute')
++    receive_tokens = int(os.environ['ULACACHE_C4_RECEIVE_TOKENS'])
++    if configuration.profile_c4_capacity:
++        from sglang.srt.mem_cache.pool_host.base import host_memory_budget_bytes
++
++        tier = pool.c4_kv_pool
++        requested = (receive_tokens // pool.page_size * tier.bytes_per_page_padded
++                     * len(tier.native_binding.model_layer_indices))
++        if requested > host_memory_budget_bytes(requested):
++            raise ValueError('C4 ingress exceeds the remaining HiCache host budget')
 +    pool.pd_c4_window = pool.pd_receive_window = PagedC4ReceiveWindow(
-+        pool.c4_kv_pool, get_parallel().attn_tp_rank, pool.full_size,
-+        int(os.environ['ULACACHE_C4_RECEIVE_TOKENS']))
++        pool.c4_kv_pool, get_parallel().attn_tp_rank, pool.full_size, receive_tokens)
 +    pool._ulacache_recompute_on_retract = True
 +
 +
@@ -12032,6 +12077,12 @@ index 0000000000000000000000000000000000000000..b1fd84e09981f780cb157fc152ceeb74
 +                pool_class = create_native_owner_index_pool_class(pool_class,
 +                    index_configuration, cpu_group=group)
 +            kwargs['native_sparse_pool_class'] = pool_class
++            if bounded.profile_c4_capacity:
++                from sglang.srt.mem_cache.pool_host.base import host_memory_budget_scope
++
++                # Both FlowKVHostRecordPool and ingress book against the TP minimum.
++                with host_memory_budget_scope(bounded.allocation_plan.memory_budget.host_bytes):
++                    return original_build(self, **kwargs)
 +        return original_build(self, **kwargs)
 +
 +    kv_cache_configurator.KVCacheConfigurator._build_dsv4_kv_pool = build
