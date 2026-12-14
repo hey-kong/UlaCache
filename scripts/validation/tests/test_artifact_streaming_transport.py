@@ -24,6 +24,28 @@ def test_sse_keeps_fragmented_multiline_events_and_final_line():
 
 
 @pytest.mark.parametrize('mode', ['incremental', 'cumulative'])
+def test_tpot_excludes_single_bursts_but_counts_all_tokens(mode):
+    rows = []
+    for count in (1, 3, 5):
+        state = StreamAccumulator(output_mode=mode)
+        first = min(count, 3)
+        state.add(dict(output_ids=[1] * first, meta_info=dict(completion_tokens=first)), 1.)
+        if count == 5:
+            second = [1] * (2 if mode == 'incremental' else 5)
+            state.add(dict(output_ids=second, meta_info=dict(completion_tokens=5)), 3.)
+        state.add(dict(meta_info=dict(completion_tokens=count)), 4.)
+        rows.append(dict(output_tokens=count, input_tokens=8, cached_prefix_tokens=0,
+                         total_seconds=4., **state.metrics()))
+    assert [row['tpot_seconds'] for row in rows] == [None, None, .5]
+    stats = summarize(rows, 10.)
+    assert stats['tpot_valid_requests'] == stats['tpot_unobservable_requests'] == 1
+    for field in ('mean', 'p50', 'p95', 'token_weighted'):
+        assert stats[f'tpot_{field}_seconds'] == .5
+    assert stats['output_tokens_per_second'] == .9
+    assert stats['ttft_mean_seconds'] == 1.
+
+
+@pytest.mark.parametrize('mode', ['incremental', 'cumulative'])
 def test_mtp_bursts_preserve_ids_and_use_token_denominator(mode):
     state = StreamAccumulator(output_mode=mode)
     state.add(dict(output_ids=[3, 4, 5], meta_info=dict(completion_tokens=3)), 2.)

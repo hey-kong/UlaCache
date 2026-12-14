@@ -318,10 +318,27 @@ index d31682c77366948f44168b57934c8414273f7f47..240bd62c695cd561912fd21c3282c6ef
      kv_data_ptrs: List[int]
      kv_data_lens: List[int]
 diff --git a/python/sglang/srt/disaggregation/common/conn.py b/python/sglang/srt/disaggregation/common/conn.py
-index a6834df2c5fc4f0cb9e9bc7fc9d1bafb1c1dee69..c736795193001e23b310d7cb29b56ce35aa69635 100644
+index a6834df2c5fc4f0cb9e9bc7fc9d1bafb1c1dee69..79f07b77008ad9620d8341b8486ada9f283a4463 100644
 --- a/python/sglang/srt/disaggregation/common/conn.py
 +++ b/python/sglang/srt/disaggregation/common/conn.py
-@@ -2218,6 +2218,13 @@ class CommonKVReceiver(BaseKVReceiver):
+@@ -2156,6 +2156,7 @@ class CommonKVSender(BaseKVSender):
+ 
+ 
+ class CommonKVReceiver(BaseKVReceiver):
++    _ABORT_RETRY_INTERVAL = 1.0
+     _prefill_wait_start: Optional[float] = None
+     _owns_bootstrap_room: bool = True
+     _lifecycle_lock = nullcontext()
+@@ -2181,6 +2182,8 @@ class CommonKVReceiver(BaseKVReceiver):
+         self.require_staging: bool = False
+         self.init_time: Optional[float] = None
+         self._prefill_wait_start: Optional[float] = None
++        # Tracks initiation, even if the best-effort send fails. Only ACKs
++        # prove remote drain for a deferred C4 lease.
+         self.abort_notified: bool = False
+         self._abort_generation: Optional[int] = None
+         self._connection_pool_entries: Dict[str, List[Dict]] = {}
+@@ -2218,6 +2221,13 @@ class CommonKVReceiver(BaseKVReceiver):
                  f"prefill={info.decode_allocation_policy}, decode={policy}. "
                  "Set --disaggregation-decode-allocation-policy identically on both roles."
              )
@@ -335,8 +352,47 @@ index a6834df2c5fc4f0cb9e9bc7fc9d1bafb1c1dee69..c736795193001e23b310d7cb29b56ce3
          elif policy == "prefill_complete" and (
              info.attn_tp_size != 1 or info.attn_cp_size != 1 or info.pp_size != 1
          ):
+@@ -2562,7 +2572,7 @@ class CommonKVReceiver(BaseKVReceiver):
+         self.ensure_abort_notified()
+ 
+     def ensure_abort_notified(self, *, force_arm: bool = False) -> None:
+-        """Notify the prefill ranks (and arm drain-ack accounting) exactly once.
++        """Initiate the abort and arm drain-ack accounting exactly once.
+         Unlike abort(), does not overwrite the recorded root cause -- callable
+         for an already-Failed room whose failure decode did not initiate."""
+         if (
+@@ -2588,6 +2598,20 @@ class CommonKVReceiver(BaseKVReceiver):
+             self._abort_generation = self.kv_mgr.register_deferred_abort_room(
+                 self.bootstrap_room
+             )
++        self._send_abort_frames()
++
++    def retry_deferred_abort(self, now: float) -> None:
++        """Replay a held C4 room's ABORT without resetting its partial ACKs."""
++        if self._abort_generation is None or now < self._next_abort_retry_at:
++            return
++        state = self.kv_mgr._deferred_abort_ack_tracker.get(self.bootstrap_room)
++        if state is None or state.generation != self._abort_generation:
++            return
++        # A duplicate ABORT also recovers a lost ACK. Prefill checks outstanding
++        # writes and poisoned rooms again before acknowledging this generation.
++        self._send_abort_frames()
++
++    def _send_abort_frames(self) -> None:
+         for bootstrap_info in self.bootstrap_infos:
+             # Best-effort notification to prefill side that this request was aborted.
+             try:
+@@ -2609,6 +2633,8 @@ class CommonKVReceiver(BaseKVReceiver):
+                 logger.debug(
+                     f"Failed to send abort notification for room {self.bootstrap_room}: {e}"
+                 )
++        if self._abort_generation is not None:
++            self._next_abort_retry_at = time.monotonic() + self._ABORT_RETRY_INTERVAL
+ 
+ 
+ class CommonKVBootstrapServer(BaseKVBootstrapServer):
 diff --git a/python/sglang/srt/disaggregation/decode.py b/python/sglang/srt/disaggregation/decode.py
-index d6621f79959f6fdf10d0f122633ce0284001fc06..1aaa5668c682f79ea91b823cefda457609eeb607 100644
+index d6621f79959f6fdf10d0f122633ce0284001fc06..06c0ce758704ef767a1eb17a45f6be88f150fde0 100644
 --- a/python/sglang/srt/disaggregation/decode.py
 +++ b/python/sglang/srt/disaggregation/decode.py
 @@ -443,6 +443,32 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
@@ -665,26 +721,43 @@ index d6621f79959f6fdf10d0f122633ce0284001fc06..1aaa5668c682f79ea91b823cefda4576
                  indices_to_remove.add(i)
                  # Check if request was aborted due to corruption
                  if isinstance(decode_req.req.finished_reason, FINISH_ABORT):
-@@ -2940,9 +3107,15 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
+@@ -2938,21 +3105,26 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
+         """Release drained transfers; device destinations may also time out."""
+         if not self._deferred_releases:
              return
-         host_ready = torch.tensor(
-             [
+-        host_ready = torch.tensor(
+-            [
 -                req.kv_receiver.is_abort_release_safe()
 -                for req, _, _, _, _ in self._deferred_releases
 -                if self.enable_host_receive and req.host_staged
-+                (
-+                    (req.kv_receiver.kv_mgr.is_abort_release_safe(req.req.bootstrap_room, acks)
-+                     and req.c4_window.publication_ready(req))
-+                    if getattr(req, "c4_window", None) is not None
-+                    else req.kv_receiver.is_abort_release_safe()
+-            ],
+-            dtype=torch.int32,
+-        )
++        now = time.monotonic()
++        ready = []
++        for req, _, _, _, acks in self._deferred_releases:
++            if getattr(req, "c4_window", None) is not None:
++                receiver = req.kv_receiver
++                drained = receiver.kv_mgr.is_abort_release_safe(
++                    req.req.bootstrap_room, acks
 +                )
-+                for req, _, _, _, acks in self._deferred_releases
-+                if (self.enable_host_receive and req.host_staged)
-+                or getattr(req, "c4_window", None) is not None
-             ],
-             dtype=torch.int32,
-         )
-@@ -2963,7 +3136,9 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
++                if not drained:
++                    receiver.retry_deferred_abort(now)
++                ready.append(drained and req.c4_window.publication_ready(req))
++            elif self.enable_host_receive and req.host_staged:
++                ready.append(req.kv_receiver.is_abort_release_safe())
++        host_ready = torch.tensor(ready, dtype=torch.int32)
+         if host_ready.numel() and torch.distributed.get_world_size(self.gloo_group) > 1:
+             # Admission must see identical host capacity and page order on every rank.
+             torch.distributed.all_reduce(
+                 host_ready, op=torch.distributed.ReduceOp.MIN, group=self.gloo_group
+             )
+         host_ready = iter(host_ready.tolist())
+-        now = time.monotonic()
+         still_held = []
+         to_release = []
+         for (
+@@ -2963,7 +3135,9 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
              required_acks,
          ) in self._deferred_releases:
              room = decode_req.req.bootstrap_room
@@ -695,7 +768,7 @@ index d6621f79959f6fdf10d0f122633ce0284001fc06..1aaa5668c682f79ea91b823cefda4576
                  if next(host_ready):
                      to_release.append((decode_req, start_time, idx, room, True))
                  else:
-@@ -3004,6 +3179,10 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
+@@ -3004,6 +3178,10 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
  
      def release_memory_occupation(self):
          """Clean up in-flight transfers before releasing GPU memory."""
@@ -17600,6 +17673,19 @@ index 0000000000000000000000000000000000000000..07ec188d709f09d5e40dcc3428a9e90a
 +        None, None, 0, logits.logical_columns,
 +        logits.compact_query_offsets, logits.compact_input_packs)
 +    return output
+diff --git a/test/registered/unit/disaggregation/test_mooncake_deferred_kv_release.py b/test/registered/unit/disaggregation/test_mooncake_deferred_kv_release.py
+index e39324a45d6564b24b5d8401b348df81549fa248..6be2a3258b03774bf34ca5b3b16269ddde59fcfe 100644
+--- a/test/registered/unit/disaggregation/test_mooncake_deferred_kv_release.py
++++ b/test/registered/unit/disaggregation/test_mooncake_deferred_kv_release.py
+@@ -169,7 +169,7 @@ class TestMooncakeAbortNotification(
+         for i in range(num_dsts):
+             session = f"decode-session-{i}"
+             manager.decode_kv_args_table[session] = MagicMock(
+-                requires_dcp_relayout=False
++                requires_dcp_relayout=False, requires_direct_kv=False
+             )
+             manager.transfer_infos[ROOM][(DECODE_IP, DECODE_PORT + i)] = TransferInfo(
+                 room=ROOM,
 diff --git a/test/registered/unit/managers/test_load_snapshot_backends.py b/test/registered/unit/managers/test_load_snapshot_backends.py
 index 0b2bfbf1fd43c84c4ae960248c9bb3c69cfc5639..6776a5e6918ab21003a261ddc4a3a2186a19fa31 100644
 --- a/test/registered/unit/managers/test_load_snapshot_backends.py

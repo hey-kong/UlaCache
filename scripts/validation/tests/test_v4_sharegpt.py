@@ -19,19 +19,20 @@ def test_packed_sharegpt_prompts_have_no_padding_or_wraparound():
 
 
 @pytest.mark.parametrize(
-    "fault,count,length,output,retractions",
+    "fault,count,length,output,retractions,burst_size",
     [
-        (None, 256, 3, 3, (0,)),
-        (None, 256, 3, 3, (0, 1)),
-        (None, 256, 3, 3, (1,)),
-        (None, 2, 32768, 8192, (0,)),
-        ("prompt", 2, 3, 3, (0,)),
-        ("draft", 2, 3, 3, (0,)),
-        ("truncated", 2, 3, 3, (0,)),
+        (None, 256, 3, 3, (0,), 256),
+        (None, 256, 3, 3, (0, 1), 256),
+        (None, 256, 3, 3, (1,), 256),
+        (None, 2, 32768, 8192, (0,), 256),
+        (None, 2, 32768, 8192, (0,), 8192),
+        ("prompt", 2, 3, 3, (0,), 256),
+        ("draft", 2, 3, 3, (0,), 256),
+        ("truncated", 2, 3, 3, (0,), 256),
     ],
 )
 def test_v4_streaming_http_contract(
-    tmp_path, fault, count, length, output, retractions
+    tmp_path, fault, count, length, output, retractions, burst_size
 ):
     pytest.importorskip("aiohttp")
     from aiohttp import web
@@ -66,8 +67,8 @@ def test_v4_streaming_http_contract(
         await resp.prepare(request)
         key = body["input_ids"][0]
         end = n - int(n > 1 and fault == "truncated")
-        for start in range(0, end, 256):
-            stop = min(start + 256, end)
+        for start in range(0, end, burst_size):
+            stop = min(start + burst_size, end)
             meta = dict(
                 id=body["rid"],
                 prompt_tokens=2 if n > 1 and fault == "prompt" else length,
@@ -113,10 +114,22 @@ def test_v4_streaming_http_contract(
         and result["output_tokens_per_second"] > 0
     )
     assert "prefix_cache" not in result
-    assert result["ttft_mean_seconds"] >= 0 and result["tpot_mean_seconds"] >= 0
+    assert result["ttft_mean_seconds"] >= 0
+    observable = burst_size < output
+    stats = ("mean", "p50", "p95", "token_weighted")
+    if observable:
+        assert all(result[f"tpot_{name}_seconds"] > 0 for name in stats)
+    else:
+        assert all(result[f"tpot_{name}_seconds"] is None for name in stats)
+    assert result["tpot_valid_requests"] == (count if observable else 0)
+    assert result["tpot_unobservable_requests"] == (0 if observable else count)
     for row in result["results"]:
         assert row["input_tokens"] == length and row["output_tokens"] == output
         assert row["cached_prefix_tokens"] == (length if row["key"] % 2 == 0 else 0)
+        assert row["observed_token_bursts"] == (output + burst_size - 1) // burst_size
+        if not observable:
+            assert row["tpot_seconds"] is None
+            continue
         assert row["tpot_seconds"] == pytest.approx(
             (row["last_token_seconds"] - row["ttft_seconds"]) / (output - 1)
         )

@@ -71,8 +71,13 @@ to this counter. A failed run produces no aggregate report.
 Compare dataset SHA-256 and per-request output hashes before comparing
 timings. The report gives client TTFT to the first token-bearing response
 and TPOT as the first-to-last token span divided by output count minus one.
-Both are in seconds. Bursts can contain several tokens. Use the mean and
-percentiles together with total retractions and actual output TPS.
+Both are in seconds. A multi-token response with fewer than two token-bearing
+events has no observable interval. Its `tpot_seconds` is `null` and it is
+excluded from TPOT means, percentiles and both sides of the weighted ratio.
+The report counts these requests in `tpot_unobservable_requests` and measured
+requests in `tpot_valid_requests`. A one-token response has no TPOT and
+belongs to neither count. TTFT, throughput and retractions include all
+completed requests. Check the counts before comparing latency across runs.
 
 The one warmup request generates 16 tokens outside the timed interval.
 The client then submits 256 concurrent requests, with 2,097,152 expected
@@ -254,9 +259,13 @@ This is end-to-end throughput. Report standalone and PD separately.
   replays the held output token exactly once. Inputs that cannot be restored
   from IDs or a grown prefix beyond staging capacity use the retryable abort.
 * Aborted transfers hold staging, metadata and native pages until all TP ranks
-  confirm remote drain. A lost acknowledgement can strand capacity. Fence the
-  sender and restart the pair if the transport cannot recover. A timeout
-  alone never returns those pages to the allocator.
+  confirm remote drain and local completion. Each D rank missing a drain ACK
+  retries ABORT for that room at most once per second, keeping its generation
+  and any ACKs already received. This also recovers a lost ACK because P
+  rechecks outstanding writes before replying to a duplicate ABORT. A rank
+  waiting only for a local event or a peer vote sends no retries. Timeouts
+  never release these pages. If P cannot establish drain, fence the sender
+  and restart the pair.
 
 ## CPU checks
 
@@ -265,6 +274,6 @@ export HISPARSE_NATIVE_SOURCE_ROOT="$SG"
 python scripts/validation/apply_patch.py --check --sglang-root "$SG"
 python scripts/validation/check.py --sglang-root "$SG"
 python -m pytest -q scripts/validation/tests/test_v4_paged_tp4.py scripts/validation/tests/test_v4_sharegpt.py
-python -m pytest -q scripts/validation/tests/test_v4_c4_gloo.py
+python -m pytest -q scripts/validation/tests/test_v4_c4_gloo.py scripts/validation/tests/test_artifact_streaming_transport.py
 python -m pytest -q
 ```

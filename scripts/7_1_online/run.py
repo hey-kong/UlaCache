@@ -137,7 +137,8 @@ class StreamAccumulator:
         return dict(
             ttft_seconds=times[0],
             last_token_seconds=times[-1],
-            tpot_seconds=span / (len(self.ids) - 1) if len(self.ids) > 1 else None,
+            # A single token-bearing event reveals no inter-token interval.
+            tpot_seconds=span / (len(self.ids) - 1) if len(times) > 1 else None,
             decode_arrival_span_seconds=span,
             observed_token_bursts=len(times),
             first_burst_tokens=self.observations[0]["tokens_in_chunk"],
@@ -201,9 +202,14 @@ def summarize(records, elapsed_seconds):
         value[name + "_mean_seconds"] = sum(values) / len(values) if values else None
         value[name + "_p50_seconds"] = percentile(values, 0.5)
         value[name + "_p95_seconds"] = percentile(values, 0.95)
-    denominator = sum(r["output_tokens"] - 1 for r in records if r["output_tokens"] > 1)
+    measured = [r for r in records if r.get("tpot_seconds") is not None]
+    value["tpot_valid_requests"] = len(measured)
+    value["tpot_unobservable_requests"] = sum(
+        r["output_tokens"] > 1 and r.get("tpot_seconds") is None for r in records
+    )
+    denominator = sum(r["output_tokens"] - 1 for r in measured)
     value["tpot_token_weighted_seconds"] = (
-        sum(r["decode_arrival_span_seconds"] for r in records if r["output_tokens"] > 1)
+        sum(r["decode_arrival_span_seconds"] for r in measured)
         / denominator
         if denominator
         else None
