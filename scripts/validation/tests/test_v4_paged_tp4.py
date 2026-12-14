@@ -330,7 +330,7 @@ def test_profile_tp4_and_pd_guards(srt):
 
 
 @pytest.mark.parametrize("async_copy", [False, True])
-def test_recompute_wire_boundary_and_publication(srt, async_copy):
+def test_recompute_wire_boundary_and_publication(srt, async_copy, monkeypatch):
     decode = srt / "disaggregation/decode.py"
     receiver = request(19)
     writer = Mock()
@@ -354,11 +354,17 @@ def test_recompute_wire_boundary_and_publication(srt, async_copy):
                 disaggregation_decode_allocation_policy="early",
             ),
             CLIP_MAX_NEW_TOKEN=8192,
+            KVPoll=NS(Failed=0),
             KVTransferDestination=NS(HOST=object()),
             **methods(srt / "mem_cache/common.py", None, "kv_to_page_indices"),
         ),
     )()
     queue._owner_receive_window = window
+    queue.gloo_group = object()
+    vote = Mock()
+    monkeypatch.setattr(torch.distributed, "all_reduce", vote)
+    receiver.kv_receiver.init_time = 1.0
+    receiver.kv_receiver.conclude_state = None
     queue.token_to_kv_pool = NS(pd_c4_window=window)
     queue.req_to_metadata_buffer_idx_allocator = NS(alloc=lambda: 2)
     queue.transfer_queue = NS(enable_staging=False)
@@ -407,6 +413,11 @@ def test_recompute_wire_boundary_and_publication(srt, async_copy):
         256,
         states,
         decode_prefix_len=0,
+    )
+    vote.assert_called_once()
+    assert vote.call_args.args[0].item() == 1
+    assert vote.call_args.kwargs == dict(
+        op=torch.distributed.ReduceOp.MIN, group=queue.gloo_group
     )
     args, kwargs = receiver.kv_receiver.send_metadata.call_args
     assert args[0].tolist() == [0, 1] and args[2] is states

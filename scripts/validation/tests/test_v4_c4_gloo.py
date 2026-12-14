@@ -134,18 +134,13 @@ def _worker(rank, root, rendezvous):
             assert good.req.output_ids == [42] and writer.call_count == 4
             assert window.available_records == 256 and indices.free.call_count == 2
         _check_drain_retries(rank, queue, decode)
+        _check_early_rebootstrap(rank, queue, decode)
     finally:
         dist.destroy_process_group()
 
 
-def _check_drain_retries(rank, queue, decode):
-    """Run both Mooncake control handlers, replacing only the socket transport."""
-    from sglang.srt.disaggregation.common.conn import AbortAck
-    from sglang.srt.disaggregation.mooncake.conn import (
-        MooncakeKVManager,
-        MooncakeKVReceiver,
-    )
-    from scripts.validation.tests.test_v4_paged_tp4 import make_window, request
+def _control_peers(rank):
+    from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager
 
     prefill = MooncakeKVManager.__new__(MooncakeKVManager)
     prefill.enable_deferred_decode_kv_release = True
@@ -161,6 +156,16 @@ def _check_drain_retries(rank, queue, decode):
     manager.local_ip, manager.rank_port = "127.0.0.1", 7000 + rank
     manager._deferred_abort_ack_tracker = {}
     manager._deferred_abort_generation = 0
+    return prefill, manager
+
+
+def _check_drain_retries(rank, queue, decode):
+    """Run both Mooncake control handlers, replacing only the socket transport."""
+    from sglang.srt.disaggregation.common.conn import AbortAck
+    from sglang.srt.disaggregation.mooncake.conn import MooncakeKVReceiver
+    from scripts.validation.tests.test_v4_paged_tp4 import make_window, request
+
+    prefill, manager = _control_peers(rank)
     window = make_window(rank, pages=512, full_pages=512)
     room = 19
     rooms = queue.metadata_buffers.bootstrap_room
@@ -255,6 +260,151 @@ def _check_drain_retries(rank, queue, decode):
             indices.free.assert_called_once_with(0)
             receiver.clear.assert_called_once()
             window.require_retired()
+
+
+def _check_early_rebootstrap(rank, queue, decode):
+    """Exercise real early metadata, HTTP error handling and room reuse over TP4."""
+    from collections import defaultdict
+
+    import zmq
+    from sglang.srt.disaggregation.base.conn import KVPoll
+    from sglang.srt.disaggregation.common.conn import ABORT_TAG
+    from sglang.srt.disaggregation.mooncake.conn import MooncakeKVReceiver
+    from scripts.validation.tests.test_v4_paged_tp4 import make_window, request
+
+    prefill, manager = _control_peers(rank)
+    room = 19
+    addr = "127.0.0.1:8998"
+    manager.attn_tp_rank = rank
+    manager.attn_cp_rank = manager.pp_rank = 0
+    manager.defer_decode_allocation = manager.enable_staging = False
+    manager.deferred_bootstrap = prefill.deferred_bootstrap = None
+    manager._staging_outstanding = {}
+    manager._deferred_ack_targets = {}
+    manager._deferred_ack_poisoned_rooms = set()
+    manager.request_status = {}
+    manager.required_prefill_response_num_table = {}
+    manager.prefill_response_tracker = defaultdict(set)
+    manager.addr_to_rooms_tracker = defaultdict(set)
+    manager.connection_lock = Lock()
+    manager.failure_lock = Lock()
+    manager.failure_records = {}
+    manager.waiting_timeout = 60
+    manager.get_session_id = lambda: "decode"
+    manager.prefill_info_table = {addr: NS(prefill_http_port=30000)}
+    manager._get_prefill_recompute_session = Mock()
+    manager._get_prefill_recompute_session().post.return_value = NS(
+        status_code=503, text="unavailable"
+    )
+    executor = Mock()
+    manager._ensure_prefill_recompute_executor = lambda: executor
+    prefill._send_multipart_locked = lambda endpoint, frames, **kw: (
+        manager.handle_abort_ack_message(frames)
+    )
+    window = make_window(rank, pages=512, full_pages=512, writer=Mock())
+    pre = decode.DecodePreallocQueue.__new__(decode.DecodePreallocQueue)
+    pre.gloo_group = queue.gloo_group
+    pre.transfer_queue = queue
+    pre.kv_manager = manager
+    pre.token_to_kv_pool = NS(pd_c4_window=window)
+    pre.req_to_metadata_buffer_idx_allocator = Mock()
+    pre.req_to_metadata_buffer_idx_allocator.alloc.return_value = 0
+    pre._num_published_destinations = 0
+    rooms = queue.metadata_buffers.bootstrap_room
+    aborts = []
+
+    def start(req, fail_rank=None):
+        def send(frames):
+            if frames[0] == ABORT_TAG:
+                aborts.append(frames)
+                prefill._handle_abort_notification(frames)
+            elif rank == fail_rank:
+                raise zmq.Again()
+
+        executor.reset_mock()
+        prefill.request_status[room] = KVPoll.Bootstrapping
+        receiver = MooncakeKVReceiver(manager, addr, room)
+        receiver.bootstrap_infos = [
+            dict(rank_ip="127.0.0.1", rank_port=8000 + rank, is_dummy=False)
+        ]
+        receiver.required_dst_info_num = 1
+        receiver._connect_to_bootstrap_server = lambda info: (
+            NS(send_multipart=send),
+            Lock(),
+        )
+        manager.update_status(room, KVPoll.WaitingForInput)
+        req.bootstrap_host = "127.0.0.1"
+        req.origin_input_ids = range(32768)
+        req.output_ids = getattr(req, "output_ids", [])
+        req.pd_rebootstrap_in_progress = True
+        req.pd_rebootstrap_forced_output_id = 123 + len(req.output_ids)
+        tokens = len(req.origin_input_ids) + len(req.output_ids)
+        ids = torch.arange(256, tokens + 256)
+        req.build_rebootstrap_payload = lambda: {"rid": req.rid}
+        transfer = decode.DecodeRequest(req, receiver, is_rebootstrap=True)
+        with patch.object(
+            decode,
+            "get_disagg",
+            return_value=NS(disaggregation_decode_allocation_policy="early"),
+        ):
+            pre._send_kv_metadata(transfer, ids, 256)
+        rooms[0, 0] = room
+        queue.add(transfer)
+        assert window.available_records == 131072 - ((tokens + 255) // 256) * 256
+        return receiver
+
+    def http_503(call):
+        if rank == 0:
+            fn, *args = call.args
+            fn(*args)
+
+    for failed_rank, unarmed in ((0, False), (3, False), (0, True), (None, False)):
+        generation = manager._deferred_abort_generation
+        receiver = start(request(room).req, failed_rank)
+        if failed_rank is None:
+            # A genuine HTTP failure of the live attempt still aborts all ranks.
+            http_503(executor.submit.call_args)
+        elif unarmed and rank == failed_rank:
+            # Simulate cancellation before a failed send has set init_time.
+            receiver.abort()
+            assert receiver.abort_notified and receiver._abort_generation is None
+        if failed_rank is not None:
+            executor.submit.assert_not_called()
+        with patch.object(decode, "release_kv_cache") as release:
+            assert queue.pop_transferred() == []
+            assert queue.num_pending_deferred_releases() == 1
+            assert receiver._abort_generation == generation + 1
+            assert manager.is_abort_release_safe(room, 1)
+            queue.resolve_deferred_releases()
+            release.assert_called_once()
+        assert not queue.has_pending_deferred_releases()
+        assert not manager._deferred_abort_ack_tracker
+        assert window.available_records == 131072
+
+    # Park a real HTTP callback until the same request reuses the room.
+    aborts.clear()
+    req = request(room).req
+    for attempt in range(2):
+        receiver = start(req)
+        assert executor.submit.call_count == int(rank == 0)
+        if attempt == 0:
+            first = executor.submit.call_args
+        else:
+            http_503(first)
+            assert manager.request_status[room] == KVPoll.WaitingForInput
+            assert prefill.request_status[room] == KVPoll.Bootstrapping
+        manager.update_status(room, KVPoll.Success)
+        if attempt == 1:
+            # The control thread has seen success before the scheduler polls.
+            http_503(executor.submit.call_args)
+        assert queue.pop_transferred() == []
+        assert queue.pop_transferred() == [req]
+        assert req.output_ids == [123, 124][: attempt + 1]
+        assert req.pd_rebootstrap_forced_output_id is None
+        assert not receiver._owns_bootstrap_room
+        assert not aborts and not manager.failure_records
+        assert not manager._deferred_abort_ack_tracker
+        assert window.available_records == 131072
 
 
 def test_c4_failure_is_collective(tmp_path, monkeypatch):

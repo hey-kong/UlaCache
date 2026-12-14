@@ -258,6 +258,13 @@ This is end-to-end throughput. Report standalone and PD separately.
   frees native pages, reissues committed token IDs to P, republishes KV and
   replays the held output token exactly once. Inputs that cannot be restored
   from IDs or a grown prefix beyond staging capacity use the retryable abort.
+* During C4 rebootstrap with `early` allocation, D performs one CPU MIN vote
+  across the attention TP group after sending the destinations. Only when all
+  four sends succeed does the leader post the recompute request to P. A failed
+  send still goes through transfer cleanup. If cancellation already sent an
+  untagged ABORT, cleanup arms one generation and sends a tagged ABORT.
+  A late HTTP error is ignored once KV transfer succeeds or the receiver
+  retires, even if the next attempt uses the same room.
 * Aborted transfers hold staging, metadata and native pages until all TP ranks
   confirm remote drain and local completion. Each D rank missing a drain ACK
   retries ABORT for that room at most once per second, keeping its generation
@@ -276,4 +283,19 @@ python scripts/validation/check.py --sglang-root "$SG"
 python -m pytest -q scripts/validation/tests/test_v4_paged_tp4.py scripts/validation/tests/test_v4_sharegpt.py
 python -m pytest -q scripts/validation/tests/test_v4_c4_gloo.py scripts/validation/tests/test_artifact_streaming_transport.py
 python -m pytest -q
+```
+
+The four-process Gloo test injects failed sends on the leader and a peer,
+a cancellation before the transfer timer starts, a live HTTP 503 and a
+delayed 503 after room reuse. It uses simulated transport endpoints.
+For the upstream transport and lifecycle tests, install SGLang's test
+dependencies and run the following from the same checkout.
+
+```bash
+unit="$SG/test/registered/unit/disaggregation"
+PYTHONPATH="$SG/python:$SG:$SG/test" python -m pytest -q \
+  "$unit/test_mooncake_transfer_batching.py" "$unit/test_prefill_complete_integration.py" \
+  "$unit/test_deferred_decode_kv_release.py" "$unit/test_mooncake_deferred_kv_release.py" \
+  "$unit/test_decode_queue_cleanup.py" "$unit/test_dsv4_retract_rebootstrap.py" \
+  "$unit/test_deferred_bootstrap.py"
 ```
