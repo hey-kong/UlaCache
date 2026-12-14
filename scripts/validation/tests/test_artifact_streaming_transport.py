@@ -1,6 +1,7 @@
 """Replay must measure native MTP bursts without changing generated history."""
 import asyncio
 import json
+from types import SimpleNamespace
 
 import pytest
 
@@ -112,6 +113,70 @@ def native_events(rank):
                 spec_verify_ct=1, spec_num_correct_drafts=2,
                 spec_num_proposed_drafts=2, dp_rank=rank)
     return [dict(output_ids=[7, 8, 9], meta_info=meta)]
+
+
+@pytest.mark.parametrize("mode", ["incremental", "cumulative"])
+@pytest.mark.parametrize("split", [False, True])
+def test_tpot_times_reads_before_parsing_buffered_frames(
+    tmp_path, monkeypatch, mode, split
+):
+    events = []
+    for i in range(128):
+        meta = dict(
+            id="request",
+            prompt_tokens=2,
+            completion_tokens=i + 1,
+            finish_reason=dict(type="length") if i == 127 else None,
+        )
+        ids = [i] if mode == "incremental" else list(range(i + 1))
+        event = dict(output_ids=ids, meta_info=meta)
+        events.append(b"data: " + json.dumps(event).encode() + b"\n\n")
+    # EOF completes the last frame without a new arrival. In the two-read
+    # case frame 65 starts in the first read and completes in the second.
+    wire = b"".join(events).rstrip()
+    boundary = sum(map(len, events[:64])) + 12
+    chunks = [wire[:boundary], wire[boundary:]] if split else [wire]
+
+    class Buffered(Session):
+        async def iter_any(self):
+            for chunk in chunks:
+                yield chunk
+
+    clock = iter([0.0, 1.0, 1.2, 2.0] if split else [0.0, 1.0, 2.0])
+    monkeypatch.setattr(
+        _streaming, "time", SimpleNamespace(perf_counter=clock.__next__)
+    )
+    first = []
+    plan = dict(
+        url="http://local",
+        attention_dp=1,
+        attention_tp=4,
+        spec_on=False,
+        stream_output_mode=mode,
+    )
+    result = asyncio.run(
+        generate(
+            Buffered([]),
+            plan,
+            [1, 2],
+            128,
+            "request",
+            None,
+            0,
+            tmp_path / "failure.json",
+            on_first_token=lambda: first.append(True),
+        )
+    )
+    assert first == [True]
+    assert result["output_ids"] == list(range(128))
+    assert result["ttft_seconds"] == 1.0 and result["total_seconds"] == 2.0
+    assert result["observed_token_bursts"] == len(chunks)
+    assert result["first_burst_tokens"] == (64 if split else 128)
+    assert result["observations"][-1]["tokens"] == 128
+    if split:
+        assert result["tpot_seconds"] == pytest.approx(0.2 / 127)
+    else:
+        assert result["tpot_seconds"] is None
 
 
 def test_native_generate_routes_and_keeps_natural_outputs(tmp_path):

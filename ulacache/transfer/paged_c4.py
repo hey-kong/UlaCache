@@ -238,6 +238,8 @@ class PagedC4ReceiveWindow:
         if self.audit is not None:
             event = dict(
                 rank=self.rank,
+                rid=request.req.rid,
+                retraction_count=request.req.retraction_count,
                 room=int(transfer.lease.key),
                 generation=transfer.lease.generation,
                 rebootstrap=request.is_rebootstrap,

@@ -725,16 +725,20 @@ def test_per_rank_receipts_and_greedy_comparison(monkeypatch, tmp_path):
         for replay in [False, True]:
             entry = request(5)
             entry.is_rebootstrap = replay
+            entry.req.retraction_count = int(replay)
+            if replay:
+                entry.c4_rebootstrap_room = 6
             window.reserve(entry, np.array([1], np.int32), 19 + int(replay))
             assert not window.publish(entry)
             assert window.publish(entry)
     report = dict(
-        inputs=[dict(input_ids=[2] * 19)],
+        inputs=[dict(key="x", input_ids=[2] * 19)],
         batch=1,
         rounds=1,
         warmup_tokens=0,
         output_tokens=2,
-        results=[dict(key="x", ids=[5, 6])],
+        retracts=1,
+        results=[dict(key="x", rid="5", retracts=1, ids=[5, 6])],
     )
     assert check["publications"](tmp_path, report, True) == dict(transfers=2, replays=1)
     check["compare"](report, report)

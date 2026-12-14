@@ -67,12 +67,18 @@ and stream interval 1. For a cumulative server pass
 of speculative activity. Each request retains the server's cached token
 count as `cached_prefix_tokens` (zero when absent) for the shared summarizer.
 The report omits the aggregate prefix hit rate because PD handoff contributes
-to this counter. A failed run produces no aggregate report.
+to this counter. Each ShareGPT request ID ends with a delimiter so SGLang's
+prefix-based cancellation of request `1` cannot cancel `10` or `100`. A failed
+run produces no aggregate report.
+
 Compare dataset SHA-256 and per-request output hashes before comparing
 timings. The report gives client TTFT to the first token-bearing response
 and TPOT as the first-to-last token span divided by output count minus one.
-Both are in seconds. A multi-token response with fewer than two token-bearing
-events has no observable interval. Its `tpot_seconds` is `null` and it is
+Both are in seconds. The client timestamps each aiohttp read before parsing.
+All token-bearing SSE events completed by the same read share one arrival,
+including a final frame completed at EOF. Network buffering can hide server
+token timings. A multi-token response with fewer than two distinct arrivals
+has no observable interval. Its `tpot_seconds` is `null` and it is
 excluded from TPOT means, percentiles and both sides of the weighted ratio.
 The report counts these requests in `tpot_unobservable_requests` and measured
 requests in `tpot_valid_requests`. A one-token response has no TPOT and
@@ -178,10 +184,18 @@ python scripts/validation/glm53_h20.py bench --dataset prompts.jsonl --batch 4 -
 python scripts/validation/check_v4_results.py plain.json replay.json --pd-audit replay-audit --require-recompute
 ```
 
-The checker rejects missing, duplicate and inconsistent owner receipts and
-reports the first differing greedy token. A receipt records completed local
-publication. Keep the P, D and router logs and Mooncake counters to corroborate
-transport. For timing, unset audit and forced-retract variables on every role.
+The checker reports the first differing greedy token. With `--pd-audit` it
+matches each Decode `rid` to the server ID in the greedy client report, even
+when multiple rounds use the same prompt. Each request needs one four-owner
+publication at `retraction_count=0` and one for every subsequent count through
+its reported `retracts`. Prefix lengths start at the prompt length, may stay
+equal or increase, and must leave the boundary token for Decode. Warmup is
+checked separately and cannot satisfy `--require-recompute`. Regenerate both
+the candidate report and the receipts if they lack these fields.
+
+A receipt records completed local publication. Keep the P, D and router
+logs and Mooncake counters to corroborate transport. For timing, unset audit
+and forced-retract variables on every role.
 Use the same warmup, prompt file, output count, batch and rounds across runs.
 The client measures actual output tokens divided by wall time from the first
 post-warmup request through the last response, including prefill and routing.
@@ -312,7 +326,7 @@ This is end-to-end throughput. Report standalone and PD separately.
 export HISPARSE_NATIVE_SOURCE_ROOT="$SG"
 python scripts/validation/apply_patch.py --check --sglang-root "$SG"
 python scripts/validation/check.py --sglang-root "$SG"
-python -m pytest -q scripts/validation/tests/test_v4_paged_tp4.py scripts/validation/tests/test_v4_sharegpt.py
+python -m pytest -q scripts/validation/tests/test_v4_paged_tp4.py scripts/validation/tests/test_v4_sharegpt.py scripts/validation/tests/test_v4_results.py
 python -m pytest -q scripts/validation/tests/test_v4_c4_gloo.py scripts/validation/tests/test_artifact_streaming_transport.py
 python -m pytest -q
 ```

@@ -45,7 +45,8 @@ async def run(args, session, rows):
     slots = asyncio.Semaphore(args.concurrency)
 
     async def one(index, row, budget):
-        rid = f"{run_id}-{index}"
+        # SGLang aborts by prefix. Terminate the index so 1 cannot match 10.
+        rid = f"{run_id}-{index}-"
         async with slots:
             result = await ONLINE["generate"](
                 session,
@@ -73,6 +74,7 @@ async def run(args, session, rows):
         result.pop("observations")
         return dict(
             key=row["key"],
+            rid=rid,
             input_tokens=meta["prompt_tokens"],
             output_tokens=len(ids),
             output_sha256=ONLINE["token_sha"](ids),

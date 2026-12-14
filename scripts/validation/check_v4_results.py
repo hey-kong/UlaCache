@@ -1,7 +1,6 @@
 """Check greedy IDs and optional per-transfer receipts from a clean PD run."""
 
 import argparse
-from collections import Counter
 import json
 from pathlib import Path
 
@@ -20,6 +19,23 @@ def compare(reference, candidate):
                 )
 
 
+def _requests(report):
+    rows, results = report["inputs"], report["results"]
+    if (
+        not rows
+        or len(rows) != report["batch"]
+        or len(results) != len(rows) * report["rounds"]
+    ):
+        raise ValueError("Unexpected benchmark request count")
+    if report["warmup_tokens"]:
+        warmup = report.get("warmup_result")
+        if not warmup or len(warmup["ids"]) != report["warmup_tokens"]:
+            raise ValueError("Missing or inconsistent warmup result")
+        yield rows[0], warmup, False
+    for i, result in enumerate(results):
+        yield rows[i % len(rows)], result, True
+
+
 def publications(directory, report, required):
     transfers = {}
     for rank in range(4):
@@ -30,29 +46,72 @@ def publications(directory, report, required):
             group = transfers.setdefault(key, {})
             if item["rank"] != rank or rank in group or item["layers"] < 1:
                 raise ValueError("Duplicate or misrouted C4 owner publication")
-            expected = len(range(rank, item["tokens"] // 4, 4))
+            rid, attempt = item.get("rid"), item.get("retraction_count")
+            if (
+                not isinstance(rid, str)
+                or not rid
+                or type(attempt) is not int
+                or attempt < 0
+                or item["rebootstrap"] is not (attempt > 0)
+            ):
+                raise ValueError(f"Invalid C4 request identity or retraction for {key}")
+            tokens = item["tokens"]
+            if type(tokens) is not int or tokens <= 0:
+                raise ValueError(f"Invalid C4 prefix length for {key}")
+            expected = len(range(rank, tokens // 4, 4))
             if item["rows_per_layer"] != expected:
                 raise ValueError(f"Wrong C4 stripe size on rank {rank}")
-            group[rank] = item["tokens"], item["layers"], item["rebootstrap"]
-    counts = Counter()
-    replays = 0
+            group[rank] = rid, attempt, tokens, item["layers"]
+
+    # Transport rooms change on every replay. Match the original Decode request
+    # and its SGLang retraction counter, independently of completion order.
+    prefixes = {}
     for key, group in transfers.items():
         if len(group) != 4 or len(set(group.values())) != 1:
             raise ValueError(f"Inconsistent TP4 publication for {key}")
-        tokens, _, replay = group[0]
-        if replay:
-            replays += 1
-        else:
-            counts[tokens] += 1
-    expected = Counter()
-    for row in report["inputs"]:
-        expected[len(row["input_ids"])] += report["rounds"]
-    if report["warmup_tokens"]:
-        expected[len(report["inputs"][0]["input_ids"])] += 1
-    if counts != expected:
-        raise ValueError(f"Expected prompt lengths {expected}, found {counts}")
-    if required and not replays:
-        raise ValueError("Missing rebootstrap evidence")
+        rid, attempt, tokens, _ = group[0]
+        if (rid, attempt) in prefixes:
+            raise ValueError(f"Duplicate C4 publication for {rid} attempt {attempt}")
+        prefixes[rid, attempt] = tokens
+
+    measured = replays = 0
+    seen = set()
+    for row, result, timed in _requests(report):
+        rid, count = result.get("rid"), result.get("retracts")
+        if (
+            not isinstance(rid, str)
+            or not rid
+            or rid in seen
+            or type(count) is not int
+            or count < 0
+            or row["key"] != result["key"]
+            or not result["ids"]
+        ):
+            raise ValueError(f"Invalid request identity or retraction count for {rid}")
+        seen.add(rid)
+        prompt = len(row["input_ids"])
+        if prefixes.pop((rid, 0), None) != prompt:
+            raise ValueError(f"Missing or incorrect initial C4 publication for {rid}")
+        # The boundary token is held out for Decode replay.
+        previous = prompt
+        for attempt in range(1, count + 1):
+            tokens = prefixes.pop((rid, attempt), None)
+            if tokens is None:
+                raise ValueError(f"Missing C4 rebootstrap for {rid} attempt {attempt}")
+            if not previous <= tokens < prompt + len(result["ids"]):
+                raise ValueError(
+                    f"Invalid C4 prefix length for {rid} attempt {attempt}"
+                )
+            previous = tokens
+        replays += count
+        if timed:
+            measured += count
+    if prefixes:
+        raise ValueError(f"Unexpected C4 publication for {next(iter(prefixes))}")
+    if measured != report["retracts"]:
+        raise ValueError("Inconsistent benchmark retraction total")
+    if required and not measured:
+        raise ValueError("Missing rebootstrap evidence for timed requests")
     return dict(transfers=len(transfers), replays=replays)
 
 

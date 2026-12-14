@@ -56,6 +56,7 @@ def test_v4_streaming_http_contract(
         report=tmp_path / "report.json",
     )
     calls = []
+    request_ids = []
 
     async def serve(request):
         body = await request.json()
@@ -63,6 +64,7 @@ def test_v4_streaming_http_contract(
         assert body["stream"] and params["ignore_eos"] and params["temperature"] == 0
         n = params["max_new_tokens"]
         calls.append(n)
+        request_ids.append(body["rid"])
         resp = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
         await resp.prepare(request)
         key = body["input_ids"][0]
@@ -106,6 +108,10 @@ def test_v4_streaming_http_contract(
     asyncio.run(exercise())
     result = json.loads(args.report.read_text())
     assert calls == [1] + [output] * count
+    # SGLang uses startswith in its running, transfer and preallocation queues.
+    assert set(request_ids[1:]) == {row["rid"] for row in result["results"]}
+    for rid in request_ids:
+        assert [other for other in request_ids if other.startswith(rid)] == [rid]
     assert result["requests"] == count and result["retracts"] == sum(
         retractions
     ) * count // len(retractions)
@@ -115,19 +121,22 @@ def test_v4_streaming_http_contract(
     )
     assert "prefix_cache" not in result
     assert result["ttft_mean_seconds"] >= 0
-    observable = burst_size < output
+    # HTTP writes may be coalesced into fewer client reads.
+    observable = sum(row["observed_token_bursts"] > 1 for row in result["results"])
     stats = ("mean", "p50", "p95", "token_weighted")
     if observable:
         assert all(result[f"tpot_{name}_seconds"] > 0 for name in stats)
     else:
         assert all(result[f"tpot_{name}_seconds"] is None for name in stats)
-    assert result["tpot_valid_requests"] == (count if observable else 0)
-    assert result["tpot_unobservable_requests"] == (0 if observable else count)
+    assert result["tpot_valid_requests"] == observable
+    assert result["tpot_unobservable_requests"] == count - observable
     for row in result["results"]:
         assert row["input_tokens"] == length and row["output_tokens"] == output
         assert row["cached_prefix_tokens"] == (length if row["key"] % 2 == 0 else 0)
-        assert row["observed_token_bursts"] == (output + burst_size - 1) // burst_size
-        if not observable:
+        assert (
+            1 <= row["observed_token_bursts"] <= (output + burst_size - 1) // burst_size
+        )
+        if row["observed_token_bursts"] == 1:
             assert row["tpot_seconds"] is None
             continue
         assert row["tpot_seconds"] == pytest.approx(
