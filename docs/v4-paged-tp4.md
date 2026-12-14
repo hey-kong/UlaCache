@@ -263,12 +263,19 @@ This is end-to-end throughput. Report standalone and PD separately.
   four sends succeed does the leader post the recompute request to P. A failed
   send still goes through transfer cleanup. If cancellation already sent an
   untagged ABORT, cleanup arms one generation and sends a tagged ABORT.
+  If the vote fails, a P rank can already have registered the destination
+  without receiving a Prefill request. Before acknowledging drain, P removes
+  the failed room, prefix length and transfer record only for a matching
+  single destination with separate device page IDs and no active sender.
+  A live sender retains responsibility for its own cleanup.
   A late HTTP error is ignored once KV transfer succeeds or the receiver
   retires, even if the next attempt uses the same room.
 * Aborted transfers hold staging, metadata and native pages until all TP ranks
   confirm remote drain and local completion. Each D rank missing a drain ACK
   retries ABORT for that room at most once per second, keeping its generation
-  and any ACKs already received. This also recovers a lost ACK because P
+  and any ACKs already received. Retries skip a busy socket lock and use
+  nonblocking ZMQ sends. A full queue defers that attempt until the next
+  interval while the lease remains held. This also recovers a lost ACK because P
   rechecks outstanding writes before replying to a duplicate ABORT. A rank
   waiting only for a local event or a peer vote sends no retries. Timeouts
   never release these pages. If P cannot establish drain, fence the sender
@@ -287,7 +294,9 @@ python -m pytest -q
 
 The four-process Gloo test injects failed sends on the leader and a peer,
 a cancellation before the transfer timer starts, a live HTTP 503 and a
-delayed 503 after room reuse. It uses simulated transport endpoints.
+delayed 503 after room reuse. It runs the P bootstrap thread with simulated
+transport endpoints for eight partial publications and exercises a saturated
+local ZMQ socket on one D rank with four pending releases.
 For the upstream transport and lifecycle tests, install SGLang's test
 dependencies and run the following from the same checkout.
 
@@ -297,5 +306,5 @@ PYTHONPATH="$SG/python:$SG:$SG/test" python -m pytest -q \
   "$unit/test_mooncake_transfer_batching.py" "$unit/test_prefill_complete_integration.py" \
   "$unit/test_deferred_decode_kv_release.py" "$unit/test_mooncake_deferred_kv_release.py" \
   "$unit/test_decode_queue_cleanup.py" "$unit/test_dsv4_retract_rebootstrap.py" \
-  "$unit/test_deferred_bootstrap.py"
+  "$unit/test_deferred_bootstrap.py" "$unit/test_disaggregation_wire.py"
 ```

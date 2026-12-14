@@ -134,6 +134,7 @@ def _worker(rank, root, rendezvous):
             assert good.req.output_ids == [42] and writer.call_count == 4
             assert window.available_records == 256 and indices.free.call_count == 2
         _check_drain_retries(rank, queue, decode)
+        _check_congested_retries(rank, queue, decode)
         _check_early_rebootstrap(rank, queue, decode)
     finally:
         dist.destroy_process_group()
@@ -161,6 +162,7 @@ def _control_peers(rank):
 
 def _check_drain_retries(rank, queue, decode):
     """Run both Mooncake control handlers, replacing only the socket transport."""
+    import zmq
     from sglang.srt.disaggregation.common.conn import AbortAck
     from sglang.srt.disaggregation.mooncake.conn import MooncakeKVReceiver
     from scripts.validation.tests.test_v4_paged_tp4 import make_window, request
@@ -172,10 +174,11 @@ def _check_drain_retries(rank, queue, decode):
     indices = queue.req_to_metadata_buffer_idx_allocator
 
     for fault in ("abort", "ack", "lost_ack", "outage"):
-        aborts, acks = [], []
+        aborts, acks, flags_sent = [], [], []
         blocked = rank == 3 and fault == "outage"
 
-        def send_abort(frames):
+        def send_abort(frames, flags=0):
+            flags_sent.append(flags)
             aborts.append(frames)
             if blocked or (rank == 3 and fault == "abort" and len(aborts) == 1):
                 raise OSError("ABORT failed")
@@ -253,6 +256,7 @@ def _check_drain_retries(rank, queue, decode):
             expected_retries = 2 if fault == "outage" else 1
             assert len(aborts) == 1 + (expected_retries if rank == 3 else 0)
             assert all(msg == aborts[0] for msg in aborts)
+            assert flags_sent == [0] + [zmq.DONTWAIT] * (len(aborts) - 1)
             assert manager._deferred_abort_generation == generation
             assert not manager._deferred_abort_ack_tracker
             assert not prefill._deferred_ack_targets
@@ -260,6 +264,82 @@ def _check_drain_retries(rank, queue, decode):
             indices.free.assert_called_once_with(0)
             receiver.clear.assert_called_once()
             window.require_retired()
+
+
+def _check_congested_retries(rank, queue, decode):
+    """Saturate one real PUSH socket while four rooms wait for TP consensus."""
+    import time
+    import zmq
+    from sglang.srt.disaggregation.mooncake.conn import MooncakeKVReceiver
+    from scripts.validation.tests.test_v4_paged_tp4 import request
+
+    _, manager = _control_peers(rank)
+    with zmq.Context() as ctx, ctx.socket(zmq.PUSH) as tx, ctx.socket(zmq.PULL) as rx:
+        tx.linger = rx.linger = 0
+        tx.sndtimeo = 1000
+        tx.sndhwm = rx.rcvhwm = 1
+        rx.bind("inproc://busy")
+        tx.connect("inproc://busy")
+        while tx.poll(0, zmq.POLLOUT):
+            tx.send(b"full", zmq.DONTWAIT)
+        lock = Lock()
+        entries = []
+        for room in range(51, 55):
+            receiver = MooncakeKVReceiver.__new__(MooncakeKVReceiver)
+            receiver.kv_mgr = manager
+            receiver.bootstrap_room = room
+            receiver.bootstrap_infos = [dict(rank_ip=manager.local_ip, rank_port=8000)]
+            receiver._connect_to_bootstrap_server = lambda info: (tx, lock)
+            receiver._abort_generation = manager.register_deferred_abort_room(room)
+            receiver._next_abort_retry_at = 0
+            if rank != 3:
+                manager.note_abort_ack(room, rank, receiver._abort_generation)
+            entry = decode.DecodeRequest(
+                request(room).req, receiver, metadata_buffer_index=0
+            )
+            entry.c4_window = Mock()
+            entry.c4_window.publication_ready.return_value = True
+            queue._defer_release(entry)
+            entries.append(entry)
+        with patch.object(queue, "_do_release") as release:
+            dist.barrier()
+            start = time.monotonic()
+            queue.resolve_deferred_releases()
+            deadlines = [e.kv_receiver._next_abort_retry_at for e in entries]
+            queue.resolve_deferred_releases()
+            elapsed = time.monotonic() - start
+            assert elapsed < 1, (rank, elapsed)
+            assert deadlines == [e.kv_receiver._next_abort_retry_at for e in entries]
+            assert queue.num_pending_deferred_releases() == 4
+            assert manager._deferred_abort_generation == 4
+            release.assert_not_called()
+            if rank == 3:
+                # Neither contention nor EAGAIN may change the generation.
+                receiver = entries[0].kv_receiver
+                busy = Mock()
+                busy.acquire.return_value = False
+                receiver._connect_to_bootstrap_server = lambda info: (tx, busy)
+                receiver.retry_deferred_abort(deadlines[0])
+                busy.acquire.assert_called_once_with(blocking=False)
+                busy.release.assert_not_called()
+                while rx.poll(0):
+                    rx.recv()
+                assert tx.poll(1000, zmq.POLLOUT)
+                receiver._connect_to_bootstrap_server = lambda info: (tx, lock)
+                receiver.retry_deferred_abort(receiver._next_abort_retry_at)
+                assert rx.poll(1000)
+                assert rx.recv_multipart()[-1] == b"1"
+                assert not manager.is_abort_release_safe(receiver.bootstrap_room, 1)
+            for entry in entries:
+                receiver = entry.kv_receiver
+                assert manager.is_abort_release_safe(receiver.bootstrap_room, 1) == (
+                    rank != 3
+                )
+                manager.note_abort_ack(
+                    receiver.bootstrap_room, rank, receiver._abort_generation
+                )
+            queue.resolve_deferred_releases()
+            assert release.call_count == 4
 
 
 def _check_early_rebootstrap(rank, queue, decode):
@@ -313,16 +393,20 @@ def _check_early_rebootstrap(rank, queue, decode):
     rooms = queue.metadata_buffers.bootstrap_room
     aborts = []
 
-    def start(req, fail_rank=None):
-        def send(frames):
+    def start(req, fail_rank=None, deliver=None):
+        def send(frames, flags=0):
             if frames[0] == ABORT_TAG:
                 aborts.append(frames)
-                prefill._handle_abort_notification(frames)
+                if deliver is None:
+                    prefill._handle_abort_notification(frames)
             elif rank == fail_rank:
                 raise zmq.Again()
+            if deliver is not None:
+                deliver(frames)
 
         executor.reset_mock()
-        prefill.request_status[room] = KVPoll.Bootstrapping
+        if deliver is None:
+            prefill.request_status[room] = KVPoll.Bootstrapping
         receiver = MooncakeKVReceiver(manager, addr, room)
         receiver.bootstrap_infos = [
             dict(rank_ip="127.0.0.1", rank_port=8000 + rank, is_dummy=False)
@@ -405,6 +489,103 @@ def _check_early_rebootstrap(rank, queue, decode):
         assert not aborts and not manager.failure_records
         assert not manager._deferred_abort_ack_tracker
         assert window.available_records == 131072
+
+    # Deliver actual metadata frames to P without creating a Prefill request.
+    # The next recv marks completion of the preceding bootstrap handler.
+    from queue import Queue
+    from threading import Event
+    from sglang.srt.disaggregation.common import conn
+    from sglang.srt.disaggregation.mooncake.conn import MooncakeKVSender
+
+    incoming, idle = Queue(), Event()
+
+    def recv():
+        idle.set()
+        return incoming.get(timeout=30)
+
+    def post(frames):
+        idle.clear()
+        incoming.put(frames)
+        assert idle.wait(5)
+
+    prefill.request_status.clear()
+    prefill.is_dummy_cp_rank = prefill.enable_trace = False
+    prefill.defer_decode_allocation = prefill._stopped = False
+    prefill.is_mla_backend = True
+    prefill.bootstrap_timeout = 60
+    prefill.server_args = NS(enable_pd_role_switch=False)
+    prefill.server_socket = NS(recv_multipart=recv)
+    prefill.transfer_infos = {}
+    prefill.req_to_decode_prefix_len = {}
+    prefill._worker_threads = []
+    prefill.start_prefill_thread()
+    try:
+        assert idle.wait(5)
+        with patch.object(decode, "release_kv_cache") as release:
+            for room in range(71, 79):
+                receiver = start(request(room).req, 3, post)
+                executor.submit.assert_not_called()
+                assert (room in prefill.transfer_infos) == (rank != 3)
+                if room == 78:
+                    # Lose the first ACK. A retry must still work after P has
+                    # removed the orphan, without recreating its state.
+                    with patch.object(prefill, "_send_multipart_locked"):
+                        assert queue.pop_transferred() == []
+                    queue.resolve_deferred_releases()
+                    assert window.available_records == 98304
+                    assert room not in prefill.transfer_infos
+                    receiver.retry_deferred_abort(receiver._next_abort_retry_at)
+                else:
+                    assert queue.pop_transferred() == []
+                queue.resolve_deferred_releases()
+                assert window.available_records == 131072
+            assert release.call_count == 8
+        assert not prefill.transfer_infos
+        assert not prefill.req_to_decode_prefix_len
+        assert not prefill.request_status
+        assert not prefill._deferred_ack_targets
+
+        # Even without a sender, pending writes still gate cleanup and ACK.
+        room = 79
+        draining = start(request(room).req, None, post)
+        prefill._staging_outstanding[room] = 1
+        draining.abort()
+        assert room in prefill.transfer_infos and room in prefill.request_status
+        assert not manager.is_abort_release_safe(room, 1)
+        prefill._staging_outstanding.pop(room)
+        prefill._maybe_ack_drained_abort(room)
+        assert manager.is_abort_release_safe(room, 1)
+        assert room not in prefill.transfer_infos and room not in prefill.request_status
+        with patch.object(decode, "release_kv_cache") as release:
+            assert queue.pop_transferred() == []
+            queue.resolve_deferred_releases()
+            release.assert_called_once()
+
+        # Reuse a previously abandoned room and protect an actual sender,
+        # even if the destination is registered before the sender opens.
+        room = 71
+        with patch.object(conn, "get_parallel", return_value=NS(num_dp_ranks=1)):
+            sender = MooncakeKVSender(prefill, addr, room)
+            assert sender.poll() == KVPoll.Bootstrapping
+            sender.clear()
+            live = start(request(room).req, None, post)
+            sender = MooncakeKVSender(prefill, addr, room)
+            assert sender.poll() == KVPoll.WaitingForInput
+            live.abort()
+            assert sender.poll() == KVPoll.Failed
+            assert room in prefill.transfer_infos
+            sender.clear()
+            assert not prefill.transfer_infos and not prefill.request_status
+            assert not prefill._early_sender_rooms
+            with patch.object(decode, "release_kv_cache") as release:
+                assert queue.pop_transferred() == []
+                queue.resolve_deferred_releases()
+                release.assert_called_once()
+    finally:
+        prefill._stopped = True
+        incoming.put(None)
+        prefill._worker_threads[0].join(5)
+        assert not prefill._worker_threads[0].is_alive()
 
 
 def test_c4_failure_is_collective(tmp_path, monkeypatch):

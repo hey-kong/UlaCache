@@ -318,7 +318,7 @@ index d31682c77366948f44168b57934c8414273f7f47..240bd62c695cd561912fd21c3282c6ef
      kv_data_ptrs: List[int]
      kv_data_lens: List[int]
 diff --git a/python/sglang/srt/disaggregation/common/conn.py b/python/sglang/srt/disaggregation/common/conn.py
-index a6834df2c5fc4f0cb9e9bc7fc9d1bafb1c1dee69..ca05ca5687cffc40b1248587eb27973817203a89 100644
+index a6834df2c5fc4f0cb9e9bc7fc9d1bafb1c1dee69..c00e92de115d2fec43ab47c9efac0c23461ee1c3 100644
 --- a/python/sglang/srt/disaggregation/common/conn.py
 +++ b/python/sglang/srt/disaggregation/common/conn.py
 @@ -1113,7 +1113,7 @@ class CommonKVManager(BaseKVManager):
@@ -408,7 +408,7 @@ index a6834df2c5fc4f0cb9e9bc7fc9d1bafb1c1dee69..ca05ca5687cffc40b1248587eb279738
  
      def _send_abort_notification(self, *, force_arm: bool = False):
          # Both abort() and the waiting timeout reach here. Once metadata is
-@@ -2588,6 +2601,20 @@ class CommonKVReceiver(BaseKVReceiver):
+@@ -2588,19 +2601,41 @@ class CommonKVReceiver(BaseKVReceiver):
              self._abort_generation = self.kv_mgr.register_deferred_abort_room(
                  self.bootstrap_room
              )
@@ -423,13 +423,44 @@ index a6834df2c5fc4f0cb9e9bc7fc9d1bafb1c1dee69..ca05ca5687cffc40b1248587eb279738
 +            return
 +        # A duplicate ABORT also recovers a lost ACK. Prefill checks outstanding
 +        # writes and poisoned rooms again before acknowledging this generation.
-+        self._send_abort_frames()
++        self._send_abort_frames(retry=True)
 +
-+    def _send_abort_frames(self) -> None:
++    def _send_abort_frames(self, *, retry: bool = False) -> None:
++        frames = AbortNotification(
++            room=self.bootstrap_room,
++            decode_ip=self.kv_mgr.local_ip,
++            decode_port=self.kv_mgr.rank_port,
++            generation=self._abort_generation,
++        ).to_zmq()
          for bootstrap_info in self.bootstrap_infos:
-             # Best-effort notification to prefill side that this request was aborted.
+-            # Best-effort notification to prefill side that this request was aborted.
              try:
-@@ -2609,6 +2636,8 @@ class CommonKVReceiver(BaseKVReceiver):
+                 sock, lock = self._connect_to_bootstrap_server(bootstrap_info)
+-                with lock:
+-                    sock.send_multipart(
+-                        AbortNotification(
+-                            room=self.bootstrap_room,
+-                            decode_ip=self.kv_mgr.local_ip,
+-                            decode_port=self.kv_mgr.rank_port,
+-                            generation=self._abort_generation,
+-                        ).to_zmq()
+-                    )
++                # The scheduler must reach the TP vote even if another thread
++                # owns the socket or the peer's PUSH queue has filled.
++                if retry:
++                    if not lock.acquire(blocking=False):
++                        continue
++                    try:
++                        sock.send_multipart(frames, flags=zmq.DONTWAIT)
++                    finally:
++                        lock.release()
++                else:
++                    with lock:
++                        sock.send_multipart(frames)
+                 logger.debug(
+                     f"Sent abort notification for room {self.bootstrap_room} "
+                     f"to {bootstrap_info.get('rank_ip', 'unknown')}:{bootstrap_info.get('rank_port', 'unknown')}"
+@@ -2609,6 +2644,8 @@ class CommonKVReceiver(BaseKVReceiver):
                  logger.debug(
                      f"Failed to send abort notification for room {self.bootstrap_room}: {e}"
                  )
@@ -864,7 +895,7 @@ index d6621f79959f6fdf10d0f122633ce0284001fc06..cb1b03b2426da366150def2bedf94b27
          # Pool is being torn down; drop held entries without per-request release.
          self._deferred_releases.clear()
 diff --git a/python/sglang/srt/disaggregation/mooncake/conn.py b/python/sglang/srt/disaggregation/mooncake/conn.py
-index 04714abf249ee3f03d97f888bd1c7eb890a8acad..5b2939a96bb1a3a92ff07398819a96634f886ba4 100644
+index 04714abf249ee3f03d97f888bd1c7eb890a8acad..0f42d08951fefdc602ba14ee4b95f95f8aab7ab0 100644
 --- a/python/sglang/srt/disaggregation/mooncake/conn.py
 +++ b/python/sglang/srt/disaggregation/mooncake/conn.py
 @@ -101,6 +101,7 @@ class TransferInfo:
@@ -901,7 +932,15 @@ index 04714abf249ee3f03d97f888bd1c7eb890a8acad..5b2939a96bb1a3a92ff07398819a9663
              dst_kv_item_len=int(msg[9].decode("ascii")),
              dst_state_item_lens=(
                  unpack_int_lists(msg[10], "I") if len(msg) > 10 else []
-@@ -377,7 +381,14 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
+@@ -239,6 +243,7 @@ def _uses_flat_entry_layout(
+ 
+ 
+ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
++    _early_sender_rooms: Optional[Set[int]] = None
+     AUX_DATA_HEADER = b"AUX_DATA"
+     # Implements teardown() below, so runtime PD role switching is supported.
+     supports_role_switch = True
+@@ -377,7 +382,14 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                      seen.add((ptr, length))
                      regions.append((ptr, length))
  
@@ -917,7 +956,7 @@ index 04714abf249ee3f03d97f888bd1c7eb890a8acad..5b2939a96bb1a3a92ff07398819a9663
          add(self.kv_args.aux_data_ptrs, self.kv_args.aux_data_lens)
          for ptrs, lens in zip(
              self.kv_args.state_data_ptrs, self.kv_args.state_data_lens
-@@ -389,7 +400,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
+@@ -389,7 +401,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
          regions = self._registerable_regions()
          if regions:
              ptrs, lens = zip(*regions)
@@ -930,7 +969,7 @@ index 04714abf249ee3f03d97f888bd1c7eb890a8acad..5b2939a96bb1a3a92ff07398819a9663
  
      def deregister_buffer_to_engine(self):
          regions = self._registerable_regions()
-@@ -2538,6 +2553,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
+@@ -2538,6 +2554,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                          is_dcp_transfer = (
                              target_rank_registration_info.requires_dcp_relayout
                          )
@@ -939,7 +978,7 @@ index 04714abf249ee3f03d97f888bd1c7eb890a8acad..5b2939a96bb1a3a92ff07398819a9663
                          chunked_dst_device_kv_indice = None
                          if is_dcp_transfer:
                              if req.dst_device_kv_indices is not None:
-@@ -2584,6 +2601,16 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
+@@ -2584,6 +2602,16 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                              or skip_kv
                          ):
                              ret = 0
@@ -956,7 +995,68 @@ index 04714abf249ee3f03d97f888bd1c7eb890a8acad..5b2939a96bb1a3a92ff07398819a9663
                          elif is_dcp_transfer:
                              dcp_token_item_lens = (
                                  target_rank_registration_info.dcp_token_item_lens
-@@ -3299,6 +3326,11 @@ class MooncakeKVReceiver(MooncakeFailureExceptionMixin, CommonKVReceiver):
+@@ -2882,7 +2910,36 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
+         except Exception as exc:
+             logger.debug("Failed to send ABORT_ACK for room %s: %s", room, exc)
+ 
++    def _send_abort_acks(self, room, targets):
++        # Called only after the normal outstanding-write and poison checks.
++        # Rebootstrap can publish a destination before the TP vote cancels
++        # /generate. In that case no sender will ever clear the room.
++        if targets and len(targets) == 1 and self._early_sender_rooms is not None:
++            with self._sender_lock:
++                peers = self.transfer_infos.get(room, {})
++                if (
++                    room not in self._early_sender_rooms
++                    and self.request_status.get(room) == KVPoll.Failed
++                    and len(peers) == 1
++                ):
++                    peer = next(iter(peers.values()))
++                    if (
++                        peer.required_dst_info_num == 1
++                        and not peer.is_dummy
++                        and peer.dst_device_kv_indices is not None
++                        and (peer.endpoint, peer.dst_port) in targets
++                    ):
++                        self.transfer_infos.pop(room, None)
++                        self.req_to_decode_prefix_len.pop(room, None)
++                        self.request_status.pop(room, None)
++        # Retire before ACK so the next generation can reuse the room.
++        # Never hold the ownership lock during network I/O.
++        super()._send_abort_acks(room, targets)
++
+     def start_prefill_thread(self):
++        if self.enable_deferred_decode_kv_release and not self.defer_decode_allocation:
++            self._sender_lock = threading.Lock()
++            self._early_sender_rooms = set()
+         recv = self._make_worker_recv(self.server_socket)
+ 
+         def bootstrap_thread():
+@@ -3152,6 +3209,10 @@ class MooncakeKVSender(MooncakeFailureExceptionMixin, CommonKVSender):
+         bootstrap_room: int,
+         req_has_disagg_prefill_dp_rank: bool = False,
+     ):
++        # Claim the room before publishing any status visible to bootstrap.
++        if mgr._early_sender_rooms is not None:
++            with mgr._sender_lock:
++                mgr._early_sender_rooms.add(bootstrap_room)
+         super().__init__(
+             mgr,
+             bootstrap_addr,
+@@ -3161,6 +3222,12 @@ class MooncakeKVSender(MooncakeFailureExceptionMixin, CommonKVSender):
+         self.init_time = time.time()
+         self._init_trace_ctx()
+ 
++    def clear(self) -> None:
++        super().clear()
++        if self.kv_mgr._early_sender_rooms is not None:
++            with self.kv_mgr._sender_lock:
++                self.kv_mgr._early_sender_rooms.discard(self.bootstrap_room)
++
+     @mooncake_trace_func(MooncakeRequestStage.MOONCAKE_SEND)
+     def send(
+         self,
+@@ -3299,6 +3366,11 @@ class MooncakeKVReceiver(MooncakeFailureExceptionMixin, CommonKVReceiver):
              )
              dst_tp_rank = str(tp_rank).encode("ascii")
              dst_attn_tp_size = str(self.kv_mgr.attn_tp_size).encode("ascii")
@@ -968,7 +1068,7 @@ index 04714abf249ee3f03d97f888bd1c7eb890a8acad..5b2939a96bb1a3a92ff07398819a9663
              dst_kv_item_len = str(kv_item_len).encode("ascii")
              dst_dcp_size = str(self.kv_mgr.dcp_size).encode("ascii")
              dst_dcp_rank = str(self.kv_mgr.dcp_rank).encode("ascii")
-@@ -3365,6 +3397,7 @@ class MooncakeKVReceiver(MooncakeFailureExceptionMixin, CommonKVReceiver):
+@@ -3365,6 +3437,7 @@ class MooncakeKVReceiver(MooncakeFailureExceptionMixin, CommonKVReceiver):
          state_indices: Optional[List] = None,
          decode_prefix_len: Optional[int] = None,
          device_kv_indices: Optional[npt.NDArray[np.int32]] = None,
@@ -976,7 +1076,7 @@ index 04714abf249ee3f03d97f888bd1c7eb890a8acad..5b2939a96bb1a3a92ff07398819a9663
      ):
          if self.bootstrap_infos is None:
              self.kv_mgr.record_failure(
-@@ -3408,6 +3441,7 @@ class MooncakeKVReceiver(MooncakeFailureExceptionMixin, CommonKVReceiver):
+@@ -3408,6 +3481,7 @@ class MooncakeKVReceiver(MooncakeFailureExceptionMixin, CommonKVReceiver):
                                  if not is_dummy and device_kv_indices is not None
                                  else b""
                              ),
@@ -17757,6 +17857,18 @@ index 0000000000000000000000000000000000000000..07ec188d709f09d5e40dcc3428a9e90a
 +        None, None, 0, logits.logical_columns,
 +        logits.compact_query_offsets, logits.compact_input_packs)
 +    return output
+diff --git a/test/registered/unit/disaggregation/test_disaggregation_wire.py b/test/registered/unit/disaggregation/test_disaggregation_wire.py
+index 5443bea7acf2bda39e7b2aded7ecfd65a40c7e17..f5bcaba25c232fa89cf1ceca83fb4d3a2c06f1a8 100644
+--- a/test/registered/unit/disaggregation/test_disaggregation_wire.py
++++ b/test/registered/unit/disaggregation/test_disaggregation_wire.py
+@@ -187,6 +187,7 @@ class TestDisaggregationWire(unittest.TestCase):
+                         manager.transfer_infos[room] = {req.mooncake_session_id: req}
+                         manager.decode_kv_args_table[req.mooncake_session_id] = (
+                             SimpleNamespace(
++                                requires_direct_kv=False,
+                                 requires_dcp_relayout=False,
+                                 dst_state_data_ptrs=[[0x2000], [0x4000]],
+                                 dst_state_item_lens=[
 diff --git a/test/registered/unit/disaggregation/test_mooncake_deferred_kv_release.py b/test/registered/unit/disaggregation/test_mooncake_deferred_kv_release.py
 index e39324a45d6564b24b5d8401b348df81549fa248..6be2a3258b03774bf34ca5b3b16269ddde59fcfe 100644
 --- a/test/registered/unit/disaggregation/test_mooncake_deferred_kv_release.py
