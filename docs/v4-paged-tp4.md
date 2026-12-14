@@ -64,7 +64,10 @@ token checks and latency statistics. The launcher sets incremental output
 and stream interval 1. For a cumulative server pass
 `--stream-output-mode cumulative`. The client checks the server's
 `prompt_tokens`, completion count, output IDs, length finish and absence
-of speculative activity. A failed run produces no aggregate report.
+of speculative activity. Each request retains the server's cached token
+count as `cached_prefix_tokens` (zero when absent) for the shared summarizer.
+The report omits the aggregate prefix hit rate because PD handoff contributes
+to this counter. A failed run produces no aggregate report.
 Compare dataset SHA-256 and per-request output hashes before comparing
 timings. The report gives client TTFT to the first token-bearing response
 and TPOT as the first-to-last token span divided by output count minus one.
@@ -237,7 +240,12 @@ This is end-to-end throughput. Report standalone and PD separately.
   time. Each D rank still copies the complete C4 pages. After the final
   owner write, a CUDA event on the scheduler stream gates the next TP
   readiness poll. The queue holds metadata and pages until every rank
-  reports completion. Failed transfers must also drain remote writers.
+  reports completion. A recoverable owner write error votes failure in that
+  same poll, even if the local event is still pending. No rank commits a
+  token for that request. All ranks hold the lease and metadata until
+  both local events and remote drain acknowledgements are complete.
+  Errors recording or querying a CUDA event still propagate because safe
+  reuse cannot be established.
   A cancellation that bypasses the normal poll may wait for its own event.
   Each layer needs `receive_tokens / 256 * 37440` pinned bytes per rank.
   Decode capacity and SWA headroom are accounted separately. A shortfall of
@@ -257,5 +265,6 @@ export HISPARSE_NATIVE_SOURCE_ROOT="$SG"
 python scripts/validation/apply_patch.py --check --sglang-root "$SG"
 python scripts/validation/check.py --sglang-root "$SG"
 python -m pytest -q scripts/validation/tests/test_v4_paged_tp4.py scripts/validation/tests/test_v4_sharegpt.py
+python -m pytest -q scripts/validation/tests/test_v4_c4_gloo.py
 python -m pytest -q
 ```

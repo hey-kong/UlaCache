@@ -25,6 +25,7 @@ class _Transfer:
     logical_pages: tuple[int, ...]
     tokens: int
     completion: torch.cuda.Event | None = None
+    submitted: bool = False
     failed: bool = False
 
 
@@ -135,8 +136,15 @@ class PagedC4ReceiveWindow:
         ):
             raise RuntimeError("C4 transfer still owns native pages")
 
+    def publication_failed(self, request):
+        return self._transfer(request).failed
+
     def publication_ready(self, request):
-        event = self._transfer(request).completion
+        """Local writers have drained. A failed stripe can drain but never commit."""
+        transfer = self._transfer(request)
+        event = transfer.completion
+        if event is None and transfer.submitted and self.device.type == "cuda":
+            raise RuntimeError("Missing CUDA completion event for submitted C4 writes")
         return event is None or event.query()
 
     def retire(self, request, *, transport_quiesced):
@@ -197,20 +205,27 @@ class PagedC4ReceiveWindow:
         """Enqueue once after the room gate. Finish after TP agrees on readiness."""
         transfer = self._transfer(request)
         if transfer.failed:
-            raise RuntimeError("Cannot republish an incomplete C4 stripe")
-        if transfer.completion is None:
+            return False
+        if not transfer.submitted:
+            transfer.submitted = True
             try:
                 self._write_stripe(transfer)
             except Exception:
-                # A later layer can fail after DMA for earlier layers was queued.
+                # A later layer can fail after earlier DMA was queued. Preserve
+                # the lease and vote Failed on the next TP metadata poll.
                 transfer.failed = True
-                raise
-            finally:
-                transfer.completion = self._record_completion()
-            if transfer.completion is not None:
-                # Always defer CUDA, even when this rank has already finished.
-                return False
-        elif not self.publication_ready(request):
+                logger.exception(
+                    "C4 owner write failed rank=%d room=%s generation=%d",
+                    self.rank,
+                    transfer.lease.key,
+                    transfer.lease.generation,
+                )
+            # Fence errors must propagate. Without a valid fence the local
+            # writer cannot be considered drained.
+            transfer.completion = self._record_completion()
+            # Even immediate completion must wait for the other owners' votes.
+            return False
+        if not self.publication_ready(request):
             return False
         written = len(range(self.rank, transfer.tokens // 4, self.degree))
         self.retire(request, transport_quiesced=True)

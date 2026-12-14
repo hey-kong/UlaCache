@@ -18,25 +18,40 @@ def test_packed_sharegpt_prompts_have_no_padding_or_wraparound():
         list(client.prompts(data, tokenizer, 4, 3, 0))
 
 
-@pytest.mark.parametrize("fault", [None, "prompt", "draft", "truncated"])
-def test_v4_streaming_http_contract(tmp_path, fault):
+@pytest.mark.parametrize(
+    "fault,count,length,output,retractions",
+    [
+        (None, 256, 3, 3, (0,)),
+        (None, 256, 3, 3, (0, 1)),
+        (None, 256, 3, 3, (1,)),
+        (None, 2, 32768, 8192, (0,)),
+        ("prompt", 2, 3, 3, (0,)),
+        ("draft", 2, 3, 3, (0,)),
+        ("truncated", 2, 3, 3, (0,)),
+    ],
+)
+def test_v4_streaming_http_contract(
+    tmp_path, fault, count, length, output, retractions
+):
     pytest.importorskip("aiohttp")
     from aiohttp import web
     from aiohttp.test_utils import TestServer
 
     dataset = tmp_path / "test.jsonl"
     dataset.write_text(
-        "".join(json.dumps(dict(key=i, input_ids=[5, 6, 7])) + "\n" for i in range(2))
+        "".join(
+            json.dumps(dict(key=i, input_ids=[i] * length)) + "\n" for i in range(count)
+        )
     )
     args = NS(
-        input=3,
-        output=3,
-        count=2,
-        concurrency=2,
+        input=length,
+        output=output,
+        count=count,
+        concurrency=count,
         dataset=dataset,
         stream_output_mode="incremental",
         warmup=1,
-        timeout=5,
+        timeout=30,
         report=tmp_path / "report.json",
     )
     calls = []
@@ -49,18 +64,25 @@ def test_v4_streaming_http_contract(tmp_path, fault):
         calls.append(n)
         resp = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
         await resp.prepare(request)
-        for i in range(n - int(n > 1 and fault == "truncated")):
+        key = body["input_ids"][0]
+        end = n - int(n > 1 and fault == "truncated")
+        for start in range(0, end, 256):
+            stop = min(start + 256, end)
             meta = dict(
                 id=body["rid"],
-                prompt_tokens=2 if n > 1 and fault == "prompt" else 3,
-                completion_tokens=i + 1,
-                num_retractions=1,
+                prompt_tokens=2 if n > 1 and fault == "prompt" else length,
+                completion_tokens=stop,
+                num_retractions=retractions[key % len(retractions)],
                 spec_num_proposed_drafts=int(n > 1 and fault == "draft"),
-                finish_reason={"type": "length"} if i == n - 1 else None,
+                finish_reason={"type": "length"} if stop == n else None,
             )
+            if key % 2 == 0:
+                meta["cached_tokens"] = length
             await resp.write(
                 b"data: "
-                + json.dumps(dict(output_ids=[100 + i], meta_info=meta)).encode()
+                + json.dumps(
+                    dict(output_ids=list(range(start, stop)), meta_info=meta)
+                ).encode()
                 + b"\n\n"
             )
         await resp.write(b"data: [DONE]\n\n")
@@ -82,12 +104,19 @@ def test_v4_streaming_http_contract(tmp_path, fault):
         return
     asyncio.run(exercise())
     result = json.loads(args.report.read_text())
-    assert calls == [1, 3, 3]
-    assert result["requests"] == 2 and result["retracts"] == 2
-    assert result["output_tokens"] == 6 and result["output_tokens_per_second"] > 0
+    assert calls == [1] + [output] * count
+    assert result["requests"] == count and result["retracts"] == sum(
+        retractions
+    ) * count // len(retractions)
+    assert (
+        result["output_tokens"] == count * output
+        and result["output_tokens_per_second"] > 0
+    )
+    assert "prefix_cache" not in result
     assert result["ttft_mean_seconds"] >= 0 and result["tpot_mean_seconds"] >= 0
     for row in result["results"]:
-        assert row["input_tokens"] == 3 and row["output_tokens"] == 3
+        assert row["input_tokens"] == length and row["output_tokens"] == output
+        assert row["cached_prefix_tokens"] == (length if row["key"] % 2 == 0 else 0)
         assert row["tpot_seconds"] == pytest.approx(
-            (row["last_token_seconds"] - row["ttft_seconds"]) / 2
+            (row["last_token_seconds"] - row["ttft_seconds"]) / (output - 1)
         )

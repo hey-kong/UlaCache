@@ -336,7 +336,7 @@ index a6834df2c5fc4f0cb9e9bc7fc9d1bafb1c1dee69..c736795193001e23b310d7cb29b56ce3
              info.attn_tp_size != 1 or info.attn_cp_size != 1 or info.pp_size != 1
          ):
 diff --git a/python/sglang/srt/disaggregation/decode.py b/python/sglang/srt/disaggregation/decode.py
-index d6621f79959f6fdf10d0f122633ce0284001fc06..8b9e83767cd80e8d579ce9f615f8c65809f8f6b4 100644
+index d6621f79959f6fdf10d0f122633ce0284001fc06..1aaa5668c682f79ea91b823cefda457609eeb607 100644
 --- a/python/sglang/srt/disaggregation/decode.py
 +++ b/python/sglang/srt/disaggregation/decode.py
 @@ -443,6 +443,32 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
@@ -622,7 +622,7 @@ index d6621f79959f6fdf10d0f122633ce0284001fc06..8b9e83767cd80e8d579ce9f615f8c658
                  for x in self.scheduler.running_batch.reqs
              )
  
-@@ -2577,6 +2724,16 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
+@@ -2577,6 +2724,20 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
              decode_req.kv_receiver = None
              return
  
@@ -633,13 +633,17 @@ index d6621f79959f6fdf10d0f122633ce0284001fc06..8b9e83767cd80e8d579ce9f615f8c658
 +                decode_req.kv_receiver = None
 +                return
 +            if not c4.publish(decode_req):
++                if c4.publication_failed(decode_req):
++                    decode_req.kv_receiver.kv_mgr.record_failure(
++                        expected_room, f"C4 owner write failed on TP rank {c4.rank}"
++                    )
 +                # Keep metadata, logical pages and room until the next TP poll.
 +                return False
 +            decode_req.c4_window = None
          self._commit_hicache_local_restore_to_req(decode_req)
  
          # Case 3: Success - commit the transfer
-@@ -2711,6 +2868,11 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
+@@ -2711,6 +2872,11 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
          kv_manager._staging_handler = self.staging_handler
  
      def _release_request(self, decode_req: DecodeRequest) -> None:
@@ -651,7 +655,7 @@ index d6621f79959f6fdf10d0f122633ce0284001fc06..8b9e83767cd80e8d579ce9f615f8c658
          if self.enable_host_receive:
              discard_kv_cache_backup(decode_req.req, self.tree_cache, "host_pool")
              if decode_req.host_staged:
-@@ -2835,7 +2997,8 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
+@@ -2835,7 +3001,8 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                          decode_req
                      ):
                          continue
@@ -661,7 +665,7 @@ index d6621f79959f6fdf10d0f122633ce0284001fc06..8b9e83767cd80e8d579ce9f615f8c658
                  indices_to_remove.add(i)
                  # Check if request was aborted due to corruption
                  if isinstance(decode_req.req.finished_reason, FINISH_ABORT):
-@@ -2940,9 +3103,15 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
+@@ -2940,9 +3107,15 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
              return
          host_ready = torch.tensor(
              [
@@ -680,7 +684,7 @@ index d6621f79959f6fdf10d0f122633ce0284001fc06..8b9e83767cd80e8d579ce9f615f8c658
              ],
              dtype=torch.int32,
          )
-@@ -2963,7 +3132,9 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
+@@ -2963,7 +3136,9 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
              required_acks,
          ) in self._deferred_releases:
              room = decode_req.req.bootstrap_room
@@ -691,7 +695,7 @@ index d6621f79959f6fdf10d0f122633ce0284001fc06..8b9e83767cd80e8d579ce9f615f8c658
                  if next(host_ready):
                      to_release.append((decode_req, start_time, idx, room, True))
                  else:
-@@ -3004,6 +3175,10 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
+@@ -3004,6 +3179,10 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
  
      def release_memory_occupation(self):
          """Clean up in-flight transfers before releasing GPU memory."""
@@ -824,10 +828,10 @@ index 04714abf249ee3f03d97f888bd1c7eb890a8acad..5b2939a96bb1a3a92ff07398819a9663
                      )
              except zmq.ZMQError:
 diff --git a/python/sglang/srt/disaggregation/utils.py b/python/sglang/srt/disaggregation/utils.py
-index 4869439a7c4e1c62146c8c4b777dd326eacb8e8c..5f5b512212008f1826a97ebdd1475e9b905a52b0 100644
+index 4869439a7c4e1c62146c8c4b777dd326eacb8e8c..f4aeeae2c4e9cc3c3ec4a8aec14bdd3044115163 100644
 --- a/python/sglang/srt/disaggregation/utils.py
 +++ b/python/sglang/srt/disaggregation/utils.py
-@@ -255,7 +255,12 @@ def _apply_metadata_gate(polls, decode_reqs, metadata_buffers) -> None:
+@@ -255,7 +255,17 @@ def _apply_metadata_gate(polls, decode_reqs, metadata_buffers) -> None:
              actual_room = metadata_buffers.bootstrap_room[
                  decode_req.metadata_buffer_index, 0
              ].item()
@@ -835,7 +839,12 @@ index 4869439a7c4e1c62146c8c4b777dd326eacb8e8c..5f5b512212008f1826a97ebdd1475e9b
 +            # Use the existing TP MIN for C4 event completion. A locally
 +            # completed copy must not release its pages ahead of its peers.
 +            c4 = getattr(decode_req, "c4_window", None)
-+            if c4 is not None and actual_room and actual_room != decode_req.req.bootstrap_room:
++            # A failed local write outranks an unfinished event on any peer.
++            # The deferred release queue checks those events again for drain.
++            if c4 is not None and (
++                c4.publication_failed(decode_req)
++                or (actual_room and actual_room != decode_req.req.bootstrap_room)
++            ):
 +                polls[i] = int(KVPoll.Failed)
 +            elif actual_room == 0 or (c4 is not None and not c4.publication_ready(decode_req)):
                  polls[i] = int(KVPoll.Transferring)

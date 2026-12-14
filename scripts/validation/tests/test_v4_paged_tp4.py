@@ -113,7 +113,8 @@ def test_published_stripes_match_native_bytes(tokens):
             for idx, slot in enumerate(slots):
                 buf[slot, : 64 * 576 : 576] = 10 * layer + idx
                 buf[slot, 64 * 576 : 64 * 584 : 8] = torch.arange(128, 192)
-        window.publish(c)
+        assert not window.publish(c)
+        assert window.publish(c)
         assert window.available_records == 768
         window.retire(b, transport_quiesced=True)
         window.require_retired()
@@ -464,6 +465,8 @@ def test_recompute_wire_boundary_and_publication(srt, async_copy):
         gate(states, [receiver], NS(bootstrap_room=torch.tensor([[99]])))
         assert states == [poll.Failed]
         event.synchronize.assert_not_called()
+    else:
+        assert commit(transfer, receiver) is False
     commit(transfer, receiver)
     assert (
         req.output_ids == [701, 702, 703, 704]
@@ -698,7 +701,8 @@ def test_per_rank_receipts_and_greedy_comparison(monkeypatch, tmp_path):
             entry = request(5)
             entry.is_rebootstrap = replay
             window.reserve(entry, np.array([1], np.int32), 19 + int(replay))
-            window.publish(entry)
+            assert not window.publish(entry)
+            assert window.publish(entry)
     report = dict(
         inputs=[dict(input_ids=[2] * 19)],
         batch=1,
@@ -1046,11 +1050,26 @@ def test_failed_c4_writer_holds_pages_until_its_event():
     event.query.return_value = False
     window._record_completion = Mock(return_value=event)
     window.reserve(req, np.array([1], np.int32), 256)
-    with pytest.raises(RuntimeError, match="layer write failed"):
-        window.publish(req)
+    assert not window.publish(req)
+    assert window.publication_failed(req)
     assert window.available_records == 0 and not window.publication_ready(req)
-    with pytest.raises(RuntimeError, match="republish"):
-        window.publish(req)
+    assert not window.publish(req)
+    assert writer.call_count == 2
+    window._record_completion.assert_called_once()
     window.retire(req, transport_quiesced=True)
     event.synchronize.assert_called_once()
     assert window.available_records == 256
+
+
+def test_missing_cuda_fence_never_authorizes_c4_reuse():
+    window = make_window(pages=1)
+    req = request(73)
+    window.reserve(req, np.array([1], np.int32), 256)
+    window.device = torch.device("cuda")
+    window._write_stripe = Mock()
+    window._record_completion = Mock(side_effect=RuntimeError("cannot record event"))
+    with pytest.raises(RuntimeError, match="cannot record event"):
+        window.publish(req)
+    with pytest.raises(RuntimeError, match="Missing CUDA completion"):
+        window.retire(req, transport_quiesced=True)
+    assert window.available_records == 0

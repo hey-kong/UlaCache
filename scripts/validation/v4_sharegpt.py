@@ -77,6 +77,7 @@ async def run(args, session, rows):
             output_tokens=len(ids),
             output_sha256=ONLINE["token_sha"](ids),
             num_retractions=meta["num_retractions"],
+            cached_prefix_tokens=meta.get("cached_tokens", 0),
             **result,
         )
 
