@@ -318,7 +318,7 @@ index d31682c77366948f44168b57934c8414273f7f47..240bd62c695cd561912fd21c3282c6ef
      kv_data_ptrs: List[int]
      kv_data_lens: List[int]
 diff --git a/python/sglang/srt/disaggregation/common/conn.py b/python/sglang/srt/disaggregation/common/conn.py
-index a6834df2c5fc4f0cb9e9bc7fc9d1bafb1c1dee69..a32bfd867564d3916737162887dcd03870afbd24 100644
+index a6834df2c5fc4f0cb9e9bc7fc9d1bafb1c1dee69..66abc79d29c28181bab5c1c957ffef42d37013d6 100644
 --- a/python/sglang/srt/disaggregation/common/conn.py
 +++ b/python/sglang/srt/disaggregation/common/conn.py
 @@ -166,6 +166,7 @@ class AbortNotification(msgspec.Struct, frozen=True):
@@ -405,16 +405,17 @@ index a6834df2c5fc4f0cb9e9bc7fc9d1bafb1c1dee69..a32bfd867564d3916737162887dcd038
                  prefill_url.rstrip("/") + "/generate",
                  json=payload,
                  timeout=self.waiting_timeout,
-@@ -2156,6 +2179,8 @@ class CommonKVSender(BaseKVSender):
+@@ -2156,6 +2179,9 @@ class CommonKVSender(BaseKVSender):
  
  
  class CommonKVReceiver(BaseKVReceiver):
 +    _ABORT_RETRY_INTERVAL = 1.0
 +    c4_recompute_attempt: Optional[int] = None
++    c4_deferred_release = False
      _prefill_wait_start: Optional[float] = None
      _owns_bootstrap_room: bool = True
      _lifecycle_lock = nullcontext()
-@@ -2175,12 +2200,14 @@ class CommonKVReceiver(BaseKVReceiver):
+@@ -2175,12 +2201,14 @@ class CommonKVReceiver(BaseKVReceiver):
          self.bootstrap_room = bootstrap_room
          self.bootstrap_addr = bootstrap_addr
          self.kv_mgr = mgr
@@ -431,7 +432,7 @@ index a6834df2c5fc4f0cb9e9bc7fc9d1bafb1c1dee69..a32bfd867564d3916737162887dcd038
          self.abort_notified: bool = False
          self._abort_generation: Optional[int] = None
          self._connection_pool_entries: Dict[str, List[Dict]] = {}
-@@ -2218,6 +2245,13 @@ class CommonKVReceiver(BaseKVReceiver):
+@@ -2218,6 +2246,13 @@ class CommonKVReceiver(BaseKVReceiver):
                  f"prefill={info.decode_allocation_policy}, decode={policy}. "
                  "Set --disaggregation-decode-allocation-policy identically on both roles."
              )
@@ -445,7 +446,7 @@ index a6834df2c5fc4f0cb9e9bc7fc9d1bafb1c1dee69..a32bfd867564d3916737162887dcd038
          elif policy == "prefill_complete" and (
              info.attn_tp_size != 1 or info.attn_cp_size != 1 or info.pp_size != 1
          ):
-@@ -2546,8 +2580,7 @@ class CommonKVReceiver(BaseKVReceiver):
+@@ -2546,8 +2581,7 @@ class CommonKVReceiver(BaseKVReceiver):
          self.kv_mgr.addr_to_rooms_tracker[self.bootstrap_addr].discard(
              self.bootstrap_room
          )
@@ -455,7 +456,7 @@ index a6834df2c5fc4f0cb9e9bc7fc9d1bafb1c1dee69..a32bfd867564d3916737162887dcd038
  
      def abort(self):
          if not self._owns_bootstrap_room:
-@@ -2562,16 +2595,20 @@ class CommonKVReceiver(BaseKVReceiver):
+@@ -2562,16 +2596,20 @@ class CommonKVReceiver(BaseKVReceiver):
          self.ensure_abort_notified()
  
      def ensure_abort_notified(self, *, force_arm: bool = False) -> None:
@@ -484,11 +485,13 @@ index a6834df2c5fc4f0cb9e9bc7fc9d1bafb1c1dee69..a32bfd867564d3916737162887dcd038
  
      def _send_abort_notification(self, *, force_arm: bool = False):
          # Both abort() and the waiting timeout reach here. Once metadata is
-@@ -2588,19 +2625,42 @@ class CommonKVReceiver(BaseKVReceiver):
+@@ -2588,19 +2626,44 @@ class CommonKVReceiver(BaseKVReceiver):
              self._abort_generation = self.kv_mgr.register_deferred_abort_room(
                  self.bootstrap_room
              )
-+        self._send_abort_frames()
++        # A leased C4 window always goes through deferred release. Even a
++        # partial metadata send will be armed and retried by the transfer queue.
++        self._send_abort_frames(nonblocking=self.c4_deferred_release)
 +
 +    def retry_deferred_abort(self, now: float) -> None:
 +        """Replay a held C4 room's ABORT without resetting its partial ACKs."""
@@ -499,9 +502,9 @@ index a6834df2c5fc4f0cb9e9bc7fc9d1bafb1c1dee69..a32bfd867564d3916737162887dcd038
 +            return
 +        # A duplicate ABORT also recovers a lost ACK. Prefill checks outstanding
 +        # writes and poisoned rooms again before acknowledging this generation.
-+        self._send_abort_frames(retry=True)
++        self._send_abort_frames(nonblocking=True)
 +
-+    def _send_abort_frames(self, *, retry: bool = False) -> None:
++    def _send_abort_frames(self, *, nonblocking: bool) -> None:
 +        frames = AbortNotification(
 +            room=self.bootstrap_room,
 +            decode_ip=self.kv_mgr.local_ip,
@@ -524,7 +527,7 @@ index a6834df2c5fc4f0cb9e9bc7fc9d1bafb1c1dee69..a32bfd867564d3916737162887dcd038
 -                    )
 +                # The scheduler must reach the TP vote even if another thread
 +                # owns the socket or the peer's PUSH queue has filled.
-+                if retry:
++                if nonblocking:
 +                    if not lock.acquire(blocking=False):
 +                        continue
 +                    try:
@@ -537,7 +540,7 @@ index a6834df2c5fc4f0cb9e9bc7fc9d1bafb1c1dee69..a32bfd867564d3916737162887dcd038
                  logger.debug(
                      f"Sent abort notification for room {self.bootstrap_room} "
                      f"to {bootstrap_info.get('rank_ip', 'unknown')}:{bootstrap_info.get('rank_port', 'unknown')}"
-@@ -2609,6 +2669,8 @@ class CommonKVReceiver(BaseKVReceiver):
+@@ -2609,6 +2672,8 @@ class CommonKVReceiver(BaseKVReceiver):
                  logger.debug(
                      f"Failed to send abort notification for room {self.bootstrap_room}: {e}"
                  )
@@ -547,7 +550,7 @@ index a6834df2c5fc4f0cb9e9bc7fc9d1bafb1c1dee69..a32bfd867564d3916737162887dcd038
  
  class CommonKVBootstrapServer(BaseKVBootstrapServer):
 diff --git a/python/sglang/srt/disaggregation/decode.py b/python/sglang/srt/disaggregation/decode.py
-index d6621f79959f6fdf10d0f122633ce0284001fc06..5606d9dd0d75f2367d859f67edca81799a125800 100644
+index d6621f79959f6fdf10d0f122633ce0284001fc06..56ff6b7992374a38d926dfb8a2f3f5357b3fc4f6 100644
 --- a/python/sglang/srt/disaggregation/decode.py
 +++ b/python/sglang/srt/disaggregation/decode.py
 @@ -22,6 +22,7 @@ from __future__ import annotations
@@ -901,7 +904,7 @@ index d6621f79959f6fdf10d0f122633ce0284001fc06..5606d9dd0d75f2367d859f67edca8179
              dst_kv_indices = self._pre_alloc(
                  decode_req.req,
                  prefix_indices,
-@@ -1791,6 +1967,23 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+@@ -1791,6 +1967,24 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
          )
          assert decode_req.metadata_buffer_index is not None
          page_indices = self._transfer_page_indices(decode_req, kv_indices, page_size)
@@ -922,10 +925,11 @@ index d6621f79959f6fdf10d0f122633ce0284001fc06..5606d9dd0d75f2367d859f67edca8179
 +                decode_req, page_indices, self._rebootstrap_prefill_len(decode_req.req)
 +            )
 +            decode_req.c4_window = c4
++            decode_req.kv_receiver.c4_deferred_release = True
          if (
              metadata_kwargs.get("destination") != KVTransferDestination.HOST
              and self.transfer_queue.enable_staging
-@@ -1800,7 +1993,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+@@ -1800,7 +1994,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
              # Register before send_metadata, which triggers the STAGING_REQ
              # prefetch (dropped for an unregistered room); tiny race, correct order.
              self.transfer_queue.staging_handler.register_decode_req(
@@ -934,7 +938,7 @@ index d6621f79959f6fdf10d0f122633ce0284001fc06..5606d9dd0d75f2367d859f67edca8179
              )
          decode_req.kv_receiver.send_metadata(
              page_indices,
-@@ -1812,7 +2005,30 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+@@ -1812,7 +2006,30 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
              decode_req.is_rebootstrap
              and get_disagg().disaggregation_decode_allocation_policy == "early"
          ):
@@ -966,7 +970,7 @@ index d6621f79959f6fdf10d0f122633ce0284001fc06..5606d9dd0d75f2367d859f67edca8179
          self._num_published_destinations += 1
          decode_req.req.time_stats.set_decode_transfer_queue_entry_time()
  
-@@ -2082,9 +2298,12 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+@@ -2082,9 +2299,12 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
              and len(self.scheduler.running_batch.reqs) > 0
          ):
              need_swa_space_for_single_req = max(
@@ -982,7 +986,7 @@ index d6621f79959f6fdf10d0f122633ce0284001fc06..5606d9dd0d75f2367d859f67edca8179
                  for x in self.scheduler.running_batch.reqs
              )
  
-@@ -2531,11 +2750,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
+@@ -2531,11 +2751,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
  
          # Validate bootstrap_room to detect context corruption
          actual_room = output_bootstrap_room[0].item()
@@ -995,7 +999,7 @@ index d6621f79959f6fdf10d0f122633ce0284001fc06..5606d9dd0d75f2367d859f67edca8179
  
          if _is_fake_transfer(decode_req.req):
              pass
-@@ -2577,6 +2792,20 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
+@@ -2577,6 +2793,20 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
              decode_req.kv_receiver = None
              return
  
@@ -1016,7 +1020,7 @@ index d6621f79959f6fdf10d0f122633ce0284001fc06..5606d9dd0d75f2367d859f67edca8179
          self._commit_hicache_local_restore_to_req(decode_req)
  
          # Case 3: Success - commit the transfer
-@@ -2711,6 +2940,11 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
+@@ -2711,6 +2941,11 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
          kv_manager._staging_handler = self.staging_handler
  
      def _release_request(self, decode_req: DecodeRequest) -> None:
@@ -1028,7 +1032,7 @@ index d6621f79959f6fdf10d0f122633ce0284001fc06..5606d9dd0d75f2367d859f67edca8179
          if self.enable_host_receive:
              discard_kv_cache_backup(decode_req.req, self.tree_cache, "host_pool")
              if decode_req.host_staged:
-@@ -2756,7 +2990,8 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
+@@ -2756,7 +2991,8 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                  self._abort_failed_transfer(decode_req)
                  error_message = (
                      f"Decode transfer failed for request rank={self.tp_rank} "
@@ -1038,7 +1042,7 @@ index d6621f79959f6fdf10d0f122633ce0284001fc06..5606d9dd0d75f2367d859f67edca8179
                  )
                  is_propagated = False
                  failure_reason = "KV transfer failed"
-@@ -2794,7 +3029,10 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
+@@ -2794,7 +3030,10 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                      self.enable_deferred_kv_release
                      and decode_req.kv_receiver.kv_mgr.enable_deferred_decode_kv_release
                  )
@@ -1050,7 +1054,7 @@ index d6621f79959f6fdf10d0f122633ce0284001fc06..5606d9dd0d75f2367d859f67edca8179
                      # A failure decode did not initiate (prefill fault, transport
                      # error, hicache restore failure) can still have sibling-rank
                      # writes in flight toward these pages. force_arm: a partial
-@@ -2835,7 +3073,8 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
+@@ -2835,7 +3074,8 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                          decode_req
                      ):
                          continue
@@ -1060,7 +1064,7 @@ index d6621f79959f6fdf10d0f122633ce0284001fc06..5606d9dd0d75f2367d859f67edca8179
                  indices_to_remove.add(i)
                  # Check if request was aborted due to corruption
                  if isinstance(decode_req.req.finished_reason, FINISH_ABORT):
-@@ -2868,11 +3107,9 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
+@@ -2868,11 +3108,9 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                  # Held for deferred release; metadata buffer freed at resolve time.
                  continue
              if self.enable_staging and self.staging_handler.is_staging_room(
@@ -1074,7 +1078,7 @@ index d6621f79959f6fdf10d0f122633ce0284001fc06..5606d9dd0d75f2367d859f67edca8179
              idx = self.queue[i].metadata_buffer_index
              assert idx != -1
              # Reset so the next owner sees actual_room == 0 ("not yet written")
-@@ -2907,7 +3144,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
+@@ -2907,7 +3145,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
          )
  
      def _do_release(self, decode_req: DecodeRequest, idx: int) -> None:
@@ -1083,7 +1087,7 @@ index d6621f79959f6fdf10d0f122633ce0284001fc06..5606d9dd0d75f2367d859f67edca8179
          if self.enable_staging and self.staging_handler.is_staging_room(room):
              self.staging_handler.unregister_decode_req(room)
          # release pre-allocated kv cache, but don't insert into the tree since it's failed
-@@ -2938,21 +3175,26 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
+@@ -2938,21 +3176,26 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
          """Release drained transfers; device destinations may also time out."""
          if not self._deferred_releases:
              return
@@ -1119,7 +1123,7 @@ index d6621f79959f6fdf10d0f122633ce0284001fc06..5606d9dd0d75f2367d859f67edca8179
          still_held = []
          to_release = []
          for (
-@@ -2962,8 +3204,10 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
+@@ -2962,8 +3205,10 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
              idx,
              required_acks,
          ) in self._deferred_releases:
@@ -1132,7 +1136,7 @@ index d6621f79959f6fdf10d0f122633ce0284001fc06..5606d9dd0d75f2367d859f67edca8179
                  if next(host_ready):
                      to_release.append((decode_req, start_time, idx, room, True))
                  else:
-@@ -3004,6 +3248,10 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
+@@ -3004,6 +3249,10 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
  
      def release_memory_occupation(self):
          """Clean up in-flight transfers before releasing GPU memory."""
@@ -1144,19 +1148,20 @@ index d6621f79959f6fdf10d0f122633ce0284001fc06..5606d9dd0d75f2367d859f67edca8179
          # Pool is being torn down; drop held entries without per-request release.
          self._deferred_releases.clear()
 diff --git a/python/sglang/srt/disaggregation/mooncake/conn.py b/python/sglang/srt/disaggregation/mooncake/conn.py
-index 04714abf249ee3f03d97f888bd1c7eb890a8acad..e6690d2ce812bbe0595670473238da6772558ecf 100644
+index 04714abf249ee3f03d97f888bd1c7eb890a8acad..0df7aafa75284652af1ed8908789f37332d5faf1 100644
 --- a/python/sglang/srt/disaggregation/mooncake/conn.py
 +++ b/python/sglang/srt/disaggregation/mooncake/conn.py
-@@ -7,7 +7,7 @@ import os
+@@ -7,7 +7,8 @@ import os
  import struct
  import threading
  import time
 -from collections import defaultdict
 +from collections import OrderedDict, defaultdict
++from contextlib import nullcontext
  from typing import Dict, List, Optional, Set, Tuple, Union
  
  import numpy as np
-@@ -101,6 +101,7 @@ class TransferInfo:
+@@ -101,6 +102,7 @@ class TransferInfo:
      is_dummy: bool
      decode_prefix_len: Optional[int] = None
      dst_device_kv_indices: Optional[npt.NDArray[np.int32]] = None
@@ -1164,7 +1169,7 @@ index 04714abf249ee3f03d97f888bd1c7eb890a8acad..e6690d2ce812bbe0595670473238da67
      # Note: always put the optional staging field at the final (it will be set through 'STAGING_RSP' pkg when needed)
      staging: Optional[StagingTransferInfo] = None
  
-@@ -134,6 +135,7 @@ class TransferInfo:
+@@ -134,6 +136,7 @@ class TransferInfo:
                  if len(msg) > 9 and msg[9] != b""
                  else None
              ),
@@ -1172,7 +1177,7 @@ index 04714abf249ee3f03d97f888bd1c7eb890a8acad..e6690d2ce812bbe0595670473238da67
          )
  
  
-@@ -160,6 +162,7 @@ class KVArgsRegisterInfo:
+@@ -160,6 +163,7 @@ class KVArgsRegisterInfo:
      requires_dcp_relayout: bool = False
      dcp_token_item_lens: Optional[List[int]] = None
      dst_kv_item_lens: List[int] = dataclasses.field(default_factory=list)
@@ -1180,7 +1185,7 @@ index 04714abf249ee3f03d97f888bd1c7eb890a8acad..e6690d2ce812bbe0595670473238da67
      staging_base_ptr: int = 0
      staging_total_size: int = 0
      staging: Optional[StagingRegisterInfo] = None
-@@ -175,7 +178,8 @@ class KVArgsRegisterInfo:
+@@ -175,7 +179,8 @@ class KVArgsRegisterInfo:
              dst_aux_ptrs=list(struct.unpack(f"{len(msg[5]) // 8}Q", msg[5])),
              dst_state_data_ptrs=unpack_int_lists(msg[6], "Q"),
              dst_tp_rank=int(msg[7].decode("ascii")),
@@ -1190,7 +1195,7 @@ index 04714abf249ee3f03d97f888bd1c7eb890a8acad..e6690d2ce812bbe0595670473238da67
              dst_kv_item_len=int(msg[9].decode("ascii")),
              dst_state_item_lens=(
                  unpack_int_lists(msg[10], "I") if len(msg) > 10 else []
-@@ -239,6 +243,8 @@ def _uses_flat_entry_layout(
+@@ -239,6 +244,8 @@ def _uses_flat_entry_layout(
  
  
  class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
@@ -1199,7 +1204,7 @@ index 04714abf249ee3f03d97f888bd1c7eb890a8acad..e6690d2ce812bbe0595670473238da67
      AUX_DATA_HEADER = b"AUX_DATA"
      # Implements teardown() below, so runtime PD role switching is supported.
      supports_role_switch = True
-@@ -377,7 +383,14 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
+@@ -377,7 +384,14 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                      seen.add((ptr, length))
                      regions.append((ptr, length))
  
@@ -1215,7 +1220,7 @@ index 04714abf249ee3f03d97f888bd1c7eb890a8acad..e6690d2ce812bbe0595670473238da67
          add(self.kv_args.aux_data_ptrs, self.kv_args.aux_data_lens)
          for ptrs, lens in zip(
              self.kv_args.state_data_ptrs, self.kv_args.state_data_lens
-@@ -389,7 +402,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
+@@ -389,7 +403,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
          regions = self._registerable_regions()
          if regions:
              ptrs, lens = zip(*regions)
@@ -1228,7 +1233,47 @@ index 04714abf249ee3f03d97f888bd1c7eb890a8acad..e6690d2ce812bbe0595670473238da67
  
      def deregister_buffer_to_engine(self):
          regions = self._registerable_regions()
-@@ -2538,6 +2555,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
+@@ -2428,6 +2446,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
+         worker_index=0,
+     ):
+         staging_strategy = None
++        # Early Mooncake counts queued chunks before handing them off. The
++        # scheduler and worker must not lose a concurrent increment/decrement.
++        count_lock = getattr(self, "_sender_lock", None) or nullcontext()
+         if self.enable_trace:
+             trace_set_thread_info(
+                 f"mooncake transfer worker {worker_index}",
+@@ -2451,12 +2472,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
+                         MooncakeRequestStage.MOONCAKE_WORKER_SEND.level,
+                     )
+ 
+-                # Counted at dequeue, before the status check, so
+-                # `outstanding == 0` means nothing is dequeued or in flight --
+-                # the predicate the abort ack relies on. The flag survives
+-                # re-enqueue on defer.
++                # Other paths count at dequeue. A deferred chunk keeps its
++                # original count across re-enqueue.
+                 if not kv_chunk.staging_counted:
+-                    self._staging_outstanding[kv_chunk.room] += 1
++                    with count_lock:
++                        self._staging_outstanding[kv_chunk.room] += 1
+                     kv_chunk.staging_counted = True
+ 
+                 # Under overlap scheduling an early cached-prefix send can
+@@ -2485,7 +2505,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
+                             MooncakeRequestStage.MOONCAKE_WORKER_SEND.level,
+                             thread_finish_flag=True,
+                         )
+-                    self._staging_outstanding.pop(kv_chunk.room, None)
++                    with count_lock:
++                        # Other chunks for this room may still be queued.
++                        self._staging_outstanding[kv_chunk.room] -= 1
++                        if self._staging_outstanding[kv_chunk.room] == 0:
++                            self._staging_outstanding.pop(kv_chunk.room)
+                     if self.enable_deferred_decode_kv_release:
+                         # Skipped => nothing written for this aborted room; ack.
+                         self._maybe_ack_drained_abort(kv_chunk.room)
+@@ -2538,6 +2562,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                          is_dcp_transfer = (
                              target_rank_registration_info.requires_dcp_relayout
                          )
@@ -1237,7 +1282,7 @@ index 04714abf249ee3f03d97f888bd1c7eb890a8acad..e6690d2ce812bbe0595670473238da67
                          chunked_dst_device_kv_indice = None
                          if is_dcp_transfer:
                              if req.dst_device_kv_indices is not None:
-@@ -2584,6 +2603,16 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
+@@ -2584,6 +2610,16 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                              or skip_kv
                          ):
                              ret = 0
@@ -1254,7 +1299,76 @@ index 04714abf249ee3f03d97f888bd1c7eb890a8acad..e6690d2ce812bbe0595670473238da67
                          elif is_dcp_transfer:
                              dcp_token_item_lens = (
                                  target_rank_registration_info.dcp_token_item_lens
-@@ -2832,6 +2861,26 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
+@@ -2770,38 +2806,38 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
+                 if staging_deferred:
+                     continue
+ 
+-                self._staging_outstanding[kv_chunk.room] -= 1
++                with count_lock:
++                    self._staging_outstanding[kv_chunk.room] -= 1
++                    # Tear down only when no chunk is still outstanding and the room
++                    # has concluded: already cleared, Success, or a Failed *last*
++                    # chunk. A non-last Failed chunk keeps the room (more chunks may
++                    # follow), not on the last chunk alone since an earlier deferred
++                    # chunk may still need to transfer.
++                    if self._staging_outstanding.get(kv_chunk.room, 0) <= 0 and (
++                        kv_chunk.room not in self.request_status
++                        or self.check_status(kv_chunk.room) == KVPoll.Success
++                        or (
++                            kv_chunk.is_last_chunk
++                            and self.check_status(kv_chunk.room) == KVPoll.Failed
++                        )
++                    ):
++                        self.transfer_infos.pop(kv_chunk.room, None)
++                        self.req_to_decode_prefix_len.pop(kv_chunk.room, None)
++                        if self.enable_staging:
++                            # Purge prefetch bookkeeping for the finished room.
++                            # Snapshot first: the scheduler thread adds concurrently.
++                            for key in list(self._staging_ctx.prefetch_requested):
++                                if key[0] == kv_chunk.room:
++                                    self._staging_ctx.prefetch_requested.discard(key)
++                            self._staging_ctx.prefetched_rooms.discard(kv_chunk.room)
++                        # Publish worker cleanup last: deferred allocation must not
++                        # acknowledge Success while this worker can still erase
++                        # bookkeeping for a subsequent transfer using the same room.
++                        self._staging_outstanding.pop(kv_chunk.room, None)
+                 if self.enable_deferred_decode_kv_release:
+-                    # In-flight write finished; if aborted and nothing outstanding,
+-                    # the pages are idle -> release the held ack.
++                    # ACK may send or take the sender lock. Finish the local
++                    # bookkeeping first and never hold that lock across I/O.
+                     self._maybe_ack_drained_abort(kv_chunk.room)
+-                # Tear down only when no chunk is still outstanding and the room
+-                # has concluded: already cleared, Success, or a Failed *last*
+-                # chunk. A non-last Failed chunk keeps the room (more chunks may
+-                # follow), not on the last chunk alone since an earlier deferred
+-                # chunk may still need to transfer.
+-                if self._staging_outstanding.get(kv_chunk.room, 0) <= 0 and (
+-                    kv_chunk.room not in self.request_status
+-                    or self.check_status(kv_chunk.room) == KVPoll.Success
+-                    or (
+-                        kv_chunk.is_last_chunk
+-                        and self.check_status(kv_chunk.room) == KVPoll.Failed
+-                    )
+-                ):
+-                    if kv_chunk.room in self.transfer_infos:
+-                        self.transfer_infos.pop(kv_chunk.room)
+-                    self.req_to_decode_prefix_len.pop(kv_chunk.room, None)
+-                    if self.enable_staging:
+-                        # Purge prefetch bookkeeping for the finished room.
+-                        # Snapshot first: the scheduler thread adds concurrently.
+-                        for key in list(self._staging_ctx.prefetch_requested):
+-                            if key[0] == kv_chunk.room:
+-                                self._staging_ctx.prefetch_requested.discard(key)
+-                        self._staging_ctx.prefetched_rooms.discard(kv_chunk.room)
+-                    # Publish worker cleanup last: deferred allocation must not
+-                    # acknowledge Success while this worker can still erase
+-                    # bookkeeping for a subsequent transfer using the same room.
+-                    self._staging_outstanding.pop(kv_chunk.room, None)
+ 
+             except Exception as e:
+                 # NOTE(shangming): Remove this when we make sure the transfer thread is bug-free
+@@ -2832,6 +2868,26 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
          self, notification: AbortNotification, room_active: bool
      ) -> None:
          room = notification.room
@@ -1281,7 +1395,7 @@ index 04714abf249ee3f03d97f888bd1c7eb890a8acad..e6690d2ce812bbe0595670473238da67
          if room_active:
              self.update_status(room, KVPoll.Failed)
  
-@@ -2882,7 +2931,37 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
+@@ -2882,7 +2938,37 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
          except Exception as exc:
              logger.debug("Failed to send ABORT_ACK for room %s: %s", room, exc)
  
@@ -1319,7 +1433,25 @@ index 04714abf249ee3f03d97f888bd1c7eb890a8acad..e6690d2ce812bbe0595670473238da67
          recv = self._make_worker_recv(self.server_socket)
  
          def bootstrap_thread():
-@@ -3151,7 +3230,27 @@ class MooncakeKVSender(MooncakeFailureExceptionMixin, CommonKVSender):
+@@ -3062,8 +3148,17 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
+         if trace_ctx is None:
+             trace_ctx = TraceNullContext()
+ 
++        # An aborted room must not reopen with old source indices still in
++        # the queue. Count each early transfer once, including queued work.
++        counted = getattr(self, "_early_sender_rooms", None) is not None
++        if counted:
++            with self._sender_lock:
++                if self.request_status.get(bootstrap_room) in (None, KVPoll.Failed):
++                    return
++                self._staging_outstanding[bootstrap_room] += 1
+         self.transfer_queues[shard_idx].put(
+             TransferKVChunk(
++                staging_counted=counted,
+                 room=bootstrap_room,
+                 prefill_kv_indices=kv_indices,
+                 index_slice=index_slice,
+@@ -3151,7 +3246,27 @@ class MooncakeKVSender(MooncakeFailureExceptionMixin, CommonKVSender):
          bootstrap_addr: str,
          bootstrap_room: int,
          req_has_disagg_prefill_dp_rank: bool = False,
@@ -1347,7 +1479,7 @@ index 04714abf249ee3f03d97f888bd1c7eb890a8acad..e6690d2ce812bbe0595670473238da67
          super().__init__(
              mgr,
              bootstrap_addr,
-@@ -3161,6 +3260,30 @@ class MooncakeKVSender(MooncakeFailureExceptionMixin, CommonKVSender):
+@@ -3161,6 +3276,56 @@ class MooncakeKVSender(MooncakeFailureExceptionMixin, CommonKVSender):
          self.init_time = time.time()
          self._init_trace_ctx()
  
@@ -1363,7 +1495,33 @@ index 04714abf249ee3f03d97f888bd1c7eb890a8acad..e6690d2ce812bbe0595670473238da67
 +        if self.kv_mgr._early_sender_rooms is not None:
 +            with self.kv_mgr._sender_lock:
 +                self.kv_mgr._early_sender_rooms.discard(self.bootstrap_room)
++                # A non-final chunk may have completed before cancellation.
++                counts = self.kv_mgr._staging_outstanding
++                if counts.get(self.bootstrap_room) == 0:
++                    counts.pop(self.bootstrap_room, None)
 +                self._owns_bootstrap_room = False
++
++    @property
++    def requires_source_drain(self) -> bool:
++        return self.kv_mgr._early_sender_rooms is not None
++
++    def stop_and_check_source_drain(self) -> bool:
++        """Latch the TP failure on this peer before sampling its local readers."""
++        if not self._owns_bootstrap_room:
++            return True
++        room = self.bootstrap_room
++        mgr = self.kv_mgr
++        # Keep advertising Failed, including on peers that previously cached
++        # Success. The scheduler votes on source readiness separately.
++        self.conclude_state = KVPoll.Failed
++        with mgr._sender_lock:
++            mgr.update_status(room, KVPoll.Failed)
++            # A failed synchronous submission can outlive its worker.
++            # No timeout makes such a source safe to recycle.
++            return (
++                mgr._staging_outstanding.get(room, 0) == 0
++                and room not in mgr._deferred_ack_poisoned_rooms
++            )
 +
 +    def clear_after_terminal_abort(self) -> None:
 +        if self.kv_mgr._early_sender_rooms is None or not self._owns_bootstrap_room:
@@ -1378,7 +1536,7 @@ index 04714abf249ee3f03d97f888bd1c7eb890a8acad..e6690d2ce812bbe0595670473238da67
      @mooncake_trace_func(MooncakeRequestStage.MOONCAKE_SEND)
      def send(
          self,
-@@ -3248,6 +3371,8 @@ class MooncakeKVSender(MooncakeFailureExceptionMixin, CommonKVSender):
+@@ -3248,6 +3413,8 @@ class MooncakeKVSender(MooncakeFailureExceptionMixin, CommonKVSender):
          self.trace_ctx.trace_req_start()
  
      def abort(self):
@@ -1387,7 +1545,7 @@ index 04714abf249ee3f03d97f888bd1c7eb890a8acad..e6690d2ce812bbe0595670473238da67
          super().abort()
          self.trace_ctx.abort(abort_info={"reason": "Aborted"})
          self.trace_ctx.trace_req_finish()
-@@ -3299,6 +3424,11 @@ class MooncakeKVReceiver(MooncakeFailureExceptionMixin, CommonKVReceiver):
+@@ -3299,6 +3466,11 @@ class MooncakeKVReceiver(MooncakeFailureExceptionMixin, CommonKVReceiver):
              )
              dst_tp_rank = str(tp_rank).encode("ascii")
              dst_attn_tp_size = str(self.kv_mgr.attn_tp_size).encode("ascii")
@@ -1399,7 +1557,7 @@ index 04714abf249ee3f03d97f888bd1c7eb890a8acad..e6690d2ce812bbe0595670473238da67
              dst_kv_item_len = str(kv_item_len).encode("ascii")
              dst_dcp_size = str(self.kv_mgr.dcp_size).encode("ascii")
              dst_dcp_rank = str(self.kv_mgr.dcp_rank).encode("ascii")
-@@ -3365,6 +3495,7 @@ class MooncakeKVReceiver(MooncakeFailureExceptionMixin, CommonKVReceiver):
+@@ -3365,6 +3537,7 @@ class MooncakeKVReceiver(MooncakeFailureExceptionMixin, CommonKVReceiver):
          state_indices: Optional[List] = None,
          decode_prefix_len: Optional[int] = None,
          device_kv_indices: Optional[npt.NDArray[np.int32]] = None,
@@ -1407,7 +1565,7 @@ index 04714abf249ee3f03d97f888bd1c7eb890a8acad..e6690d2ce812bbe0595670473238da67
      ):
          if self.bootstrap_infos is None:
              self.kv_mgr.record_failure(
-@@ -3408,6 +3539,7 @@ class MooncakeKVReceiver(MooncakeFailureExceptionMixin, CommonKVReceiver):
+@@ -3408,6 +3581,7 @@ class MooncakeKVReceiver(MooncakeFailureExceptionMixin, CommonKVReceiver):
                                  if not is_dummy and device_kv_indices is not None
                                  else b""
                              ),
@@ -1416,30 +1574,70 @@ index 04714abf249ee3f03d97f888bd1c7eb890a8acad..e6690d2ce812bbe0595670473238da67
                      )
              except zmq.ZMQError:
 diff --git a/python/sglang/srt/disaggregation/prefill.py b/python/sglang/srt/disaggregation/prefill.py
-index 27414f266cedf6adbc77be8e5a39f0804657ab38..55c9a04f651669d35a83d025a3ee321ce83b44c6 100644
+index 27414f266cedf6adbc77be8e5a39f0804657ab38..d5ff7c7539d16535e4011b05537948da52edb472 100644
 --- a/python/sglang/srt/disaggregation/prefill.py
 +++ b/python/sglang/srt/disaggregation/prefill.py
-@@ -141,6 +141,19 @@ def _transfer_start_layer(*, pool, hf_text_config) -> int:
+@@ -50,6 +50,7 @@ from sglang.srt.disaggregation.utils import (
+     MetadataBuffers,
+     ReqToMetadataIdxAllocator,
+     TransferBackend,
++    _all_reduce_polls,
+     build_kv_layer_ids,
+     build_staging_slot_metadata,
+     get_dsa_tail_state_indices,
+@@ -141,6 +142,51 @@ def _transfer_start_layer(*, pool, hf_text_config) -> int:
      )
  
  
-+def abort_terminal_prefill_sender(sender) -> None:
-+    # No later poll/failure_exception will retire a request removed here.
-+    # In-flight and bootstrap queues still use abort() followed by polling.
++def abort_terminal_prefill_sender(scheduler, req) -> bool:
++    """Return whether the inflight queue now owns the aborted source buffers."""
++    sender = getattr(req, "disagg_kv_sender", None)
 +    if sender is None or not hasattr(sender, "abort"):
-+        return
++        return False
++    if getattr(sender, "requires_source_drain", False) is True:
++        # Waiting and partial-prefill cancellation may follow an early chunk.
++        # The caller handles the client response. Keep the source visible to
++        # the compaction gate and use the same TP drain as a failed last chunk.
++        if not getattr(req, "_prefill_abort_draining", False):
++            req._prefill_abort_draining = True
++            req.pending_bootstrap = False
++            scheduler.disagg_prefill_inflight_queue.append(req)
++            sender.abort()
++        return True
 +    try:
 +        sender.abort()
 +    finally:
 +        cleanup = getattr(sender, "clear_after_terminal_abort", None)
 +        if cleanup is not None:
 +            cleanup()
++    return False
++
++
++def _gate_failed_sources(scheduler, polls):
++    # Failed wins the ordinary MIN poll even when another rank is still
++    # reading its source. Stop every peer first, then vote on readiness.
++    # Only globally failed entries participate, in the same order everywhere.
++    failed = []
++    ready = []
++    for i, poll in enumerate(polls):
++        if poll != KVPoll.Failed:
++            continue
++        sender = scheduler.disagg_prefill_inflight_queue[i].disagg_kv_sender
++        if getattr(sender, "requires_source_drain", False) is True:
++            failed.append(i)
++            ready.append(int(sender.stop_and_check_source_drain()))
++    if failed:
++        ready = _all_reduce_polls(ready, scheduler.attn_tp_cpu_group)
++        ready = _all_reduce_polls(ready, scheduler.attn_cp_cpu_group)
++        for i, drained in zip(failed, ready):
++            if not drained:
++                polls[i] = KVPoll.Transferring
 +
 +
  def maybe_release_metadata_buffer(
      req: Req, allocator: ReqToMetadataIdxAllocator
  ) -> None:
-@@ -388,6 +401,7 @@ class PrefillBootstrapQueue:
+@@ -388,6 +434,7 @@ class PrefillBootstrapQueue:
              bootstrap_addr=f"{req.bootstrap_host}:{self.bootstrap_port}",
              bootstrap_room=req.bootstrap_room,
              req_has_disagg_prefill_dp_rank=req.disagg_prefill_dp_rank is not None,
@@ -1447,26 +1645,72 @@ index 27414f266cedf6adbc77be8e5a39f0804657ab38..55c9a04f651669d35a83d025a3ee321c
          )
          self._process_req(req)
          req.pending_bootstrap = True
-@@ -572,9 +586,7 @@ class SchedulerDisaggregationPrefillMixin:
+@@ -572,9 +619,8 @@ class SchedulerDisaggregationPrefillMixin:
  
      def release_aborted_prefill_waiting_req(self: Scheduler, req: Req) -> None:
          self.clear_pending_chunk_send(req)
 -        sender = getattr(req, "disagg_kv_sender", None)
 -        if sender is not None and hasattr(sender, "abort"):
 -            sender.abort()
-+        abort_terminal_prefill_sender(getattr(req, "disagg_kv_sender", None))
++        if abort_terminal_prefill_sender(self, req):
++            return
          maybe_release_metadata_buffer(req, self.req_to_metadata_buffer_idx_allocator)
          if req.kv.holds_kv or req.kv.holds_mamba:
              release_kv_cache(req, self.tree_cache, checkpoint=False)
-@@ -1291,7 +1303,7 @@ class SchedulerDisaggregationPrefillMixin:
+@@ -1123,6 +1169,9 @@ class SchedulerDisaggregationPrefillMixin:
+             self.attn_tp_cpu_group,
+         )
+ 
++        if KVPoll.Failed in polls:
++            _gate_failed_sources(self, polls)
++
+         undone_reqs: List[Req] = []
+         # Check .poll() for the reqs in disagg_prefill_inflight_queue. If Success, respond to the client and remove it from the queue
+         for req, poll in zip(self.disagg_prefill_inflight_queue, polls):
+@@ -1146,6 +1195,16 @@ class SchedulerDisaggregationPrefillMixin:
+                     undone_reqs.append(req)
+                     continue
+ 
++            if getattr(req, "_prefill_abort_draining", False) is True:
++                if poll != KVPoll.Failed:
++                    undone_reqs.append(req)
++                    continue
++                req.disagg_kv_sender.clear_after_terminal_abort()
++                maybe_release_metadata_buffer(req, self.req_to_metadata_buffer_idx_allocator)
++                if req.kv.holds_kv or req.kv.holds_mamba:
++                    release_kv_cache(req, self.tree_cache, checkpoint=False)
++                continue
++
+             if req.pending_bootstrap:
+                 # Parked: prefill finished before bootstrap completed.
+                 if self.handle_pending_bootstrap(req, poll):
+@@ -1288,10 +1347,12 @@ class SchedulerDisaggregationPrefillMixin:
+             # A bootstrap failure or earlier abort already retired it.
+             return False
+ 
++        if getattr(req, "_prefill_abort_draining", False) is True:
++            return False
          sender = req.disagg_kv_sender
          if sender is not None:
              try:
 -                sender.abort()
-+                abort_terminal_prefill_sender(sender)
++                abort_terminal_prefill_sender(self, req)
              except Exception:
                  # Transport notification is best effort; local ownership must
                  # still be released or the next idle invariant check will fail.
+@@ -1299,9 +1360,11 @@ class SchedulerDisaggregationPrefillMixin:
+ 
+         if req.to_finish is not None and not req.finished():
+             req.update_finish_state()
+-        maybe_release_metadata_buffer(req, self.req_to_metadata_buffer_idx_allocator)
+         req.pending_bootstrap = False
+         self.tree_cache.finish(req.cache_request_handle, CacheRequestOutcome.ABORT)
++        if getattr(req, "_prefill_abort_draining", False) is True:
++            return True
++        maybe_release_metadata_buffer(req, self.req_to_metadata_buffer_idx_allocator)
+         if req.kv.holds_kv or req.kv.holds_mamba:
+             release_kv_cache(req, self.tree_cache, checkpoint=False)
+         return True
 diff --git a/python/sglang/srt/disaggregation/utils.py b/python/sglang/srt/disaggregation/utils.py
 index 4869439a7c4e1c62146c8c4b777dd326eacb8e8c..1019259097d7359f103dd48217e62ef68db4355e 100644
 --- a/python/sglang/srt/disaggregation/utils.py
@@ -3241,7 +3485,7 @@ index 7830129f0839afa07bc62f854e1849683f6a37bb..00c0e7ee8799012903f3460433af1b07
      token_usage: float = 0.0
      gen_throughput: float = 0.0
 diff --git a/python/sglang/srt/managers/scheduler.py b/python/sglang/srt/managers/scheduler.py
-index 79efa0bacc63b49c08540af6bcc644576e1b12a0..5a5cef0d9a9af38f9ad7540d35cfbdde39778fce 100644
+index 79efa0bacc63b49c08540af6bcc644576e1b12a0..21d58a223cb54acde7b32b674af95f9bd374b2f0 100644
 --- a/python/sglang/srt/managers/scheduler.py
 +++ b/python/sglang/srt/managers/scheduler.py
 @@ -91,6 +91,7 @@ from sglang.srt.disaggregation.kv_events import uses_dynamo_format
@@ -3261,15 +3505,30 @@ index 79efa0bacc63b49c08540af6bcc644576e1b12a0..5a5cef0d9a9af38f9ad7540d35cfbdde
          if self.decode_offload_manager is not None:
              self.decode_offload_manager.release_host_resources()
          destroy_global_experts_capturer()
-@@ -3682,7 +3685,7 @@ class Scheduler(
+@@ -3680,15 +3683,18 @@ class Scheduler(
+         prepare_abort(req, reason.message, reason.status_code)
+         req.time_stats.trace_ctx.abort(abort_info={"reason": reason.message})
          req.to_finish = None
++        draining = False
          if self.disaggregation_mode == DisaggregationMode.PREFILL:
              self.clear_pending_chunk_send(req)
 -            req.disagg_kv_sender.abort()
-+            abort_terminal_prefill_sender(req.disagg_kv_sender)
-             maybe_release_metadata_buffer(
-                 req, self.req_to_metadata_buffer_idx_allocator
-             )
+-            maybe_release_metadata_buffer(
+-                req, self.req_to_metadata_buffer_idx_allocator
+-            )
++            draining = abort_terminal_prefill_sender(self, req)
++            if not draining:
++                maybe_release_metadata_buffer(
++                    req, self.req_to_metadata_buffer_idx_allocator
++                )
+             req.pending_bootstrap = False
+         self._release_aborted_request(req)
+-        release_kv_cache(req, self.tree_cache, checkpoint=False)
++        if not draining:
++            release_kv_cache(req, self.tree_cache, checkpoint=False)
+ 
+         self.chunked_req = None
+         self._pending_chunked_abort_req = None
 diff --git a/python/sglang/srt/managers/scheduler_components/invariant_checker.py b/python/sglang/srt/managers/scheduler_components/invariant_checker.py
 index e1fd4233c6c58c6f7cd15c44f2a9347f78bc7ec9..7b9a4a9a737bf058b2242a16093219612ae7d461 100644
 --- a/python/sglang/srt/managers/scheduler_components/invariant_checker.py

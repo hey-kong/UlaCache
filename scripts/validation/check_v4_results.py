@@ -42,6 +42,8 @@ def publications(directory, report, required):
         path = directory / f"c4-rank-{rank}.jsonl"
         for line in path.read_text().splitlines():
             item = json.loads(line)
+            if type(item["room"]) is not int or type(item["layers"]) is not int:
+                raise ValueError("Invalid C4 room or layer count")
             key = item["room"], item["generation"]
             group = transfers.setdefault(key, {})
             if item["rank"] != rank or rank in group or item["layers"] < 1:
@@ -69,10 +71,10 @@ def publications(directory, report, required):
     for key, group in transfers.items():
         if len(group) != 4 or len(set(group.values())) != 1:
             raise ValueError(f"Inconsistent TP4 publication for {key}")
-        rid, attempt, tokens, _ = group[0]
+        rid, attempt, tokens, layers = group[0]
         if (rid, attempt) in prefixes:
             raise ValueError(f"Duplicate C4 publication for {rid} attempt {attempt}")
-        prefixes[rid, attempt] = tokens
+        prefixes[rid, attempt] = tokens, layers, key[0]
 
     measured = replays = 0
     seen = set()
@@ -90,14 +92,22 @@ def publications(directory, report, required):
             raise ValueError(f"Invalid request identity or retraction count for {rid}")
         seen.add(rid)
         prompt = len(row["input_ids"])
-        if prefixes.pop((rid, 0), None) != prompt:
+        initial = prefixes.pop((rid, 0), None)
+        if initial is None or initial[0] != prompt:
             raise ValueError(f"Missing or incorrect initial C4 publication for {rid}")
         # The boundary token is held out for Decode replay.
-        previous = prompt
+        previous, layers, room = initial
+        rooms = {room}
         for attempt in range(1, count + 1):
-            tokens = prefixes.pop((rid, attempt), None)
-            if tokens is None:
+            replay = prefixes.pop((rid, attempt), None)
+            if replay is None:
                 raise ValueError(f"Missing C4 rebootstrap for {rid} attempt {attempt}")
+            tokens, replay_layers, room = replay
+            if replay_layers != layers:
+                raise ValueError(f"Changed C4 layer count for {rid} attempt {attempt}")
+            if room in rooms:
+                raise ValueError(f"Reused C4 room for {rid} attempt {attempt}")
+            rooms.add(room)
             if not previous <= tokens < prompt + len(result["ids"]):
                 raise ValueError(
                     f"Invalid C4 prefix length for {rid} attempt {attempt}"

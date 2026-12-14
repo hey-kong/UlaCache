@@ -210,6 +210,7 @@ def _check_drain_retries(rank, queue, decode):
             request(room).req, receiver, metadata_buffer_index=0
         )
         transfer.c4_window = window
+        receiver.c4_deferred_release = True
         rooms[0, 0] = room
         indices.reset_mock()
         window.reserve(transfer, np.arange(1, 129, dtype=np.int32), 32768)
@@ -256,7 +257,7 @@ def _check_drain_retries(rank, queue, decode):
             expected_retries = 2 if fault == "outage" else 1
             assert len(aborts) == 1 + (expected_retries if rank == 3 else 0)
             assert all(msg == aborts[0] for msg in aborts)
-            assert flags_sent == [0] + [zmq.DONTWAIT] * (len(aborts) - 1)
+            assert flags_sent == [zmq.DONTWAIT] * len(aborts)
             assert manager._deferred_abort_generation == generation
             assert not manager._deferred_abort_ack_tracker
             assert not prefill._deferred_ack_targets
@@ -290,20 +291,34 @@ def _check_congested_retries(rank, queue, decode):
             receiver.bootstrap_room = room
             receiver.bootstrap_infos = [dict(rank_ip=manager.local_ip, rank_port=8000)]
             receiver._connect_to_bootstrap_server = lambda info: (tx, lock)
-            receiver._abort_generation = manager.register_deferred_abort_room(room)
-            receiver._next_abort_retry_at = 0
+            receiver.c4_deferred_release = True
+            receiver.init_time = 1
+            receiver.abort_notified = False
+            receiver._abort_generation = None
             if rank != 3:
-                manager.note_abort_ack(room, rank, receiver._abort_generation)
+                receiver._connect_to_bootstrap_server = lambda info: (Mock(), lock)
             entry = decode.DecodeRequest(
                 request(room).req, receiver, metadata_buffer_index=0
             )
             entry.c4_window = Mock()
             entry.c4_window.publication_ready.return_value = True
-            queue._defer_release(entry)
             entries.append(entry)
         with patch.object(queue, "_do_release") as release:
             dist.barrier()
             start = time.monotonic()
+            for entry in entries:
+                receiver = entry.kv_receiver
+                receiver.ensure_abort_notified(force_arm=True)
+                if rank != 3:
+                    manager.note_abort_ack(
+                        receiver.bootstrap_room, rank, receiver._abort_generation
+                    )
+                queue._defer_release(entry)
+            initial = [e.kv_receiver._next_abort_retry_at for e in entries]
+            queue.resolve_deferred_releases()
+            assert initial == [e.kv_receiver._next_abort_retry_at for e in entries]
+            for entry in entries:
+                entry.kv_receiver._next_abort_retry_at = 0
             queue.resolve_deferred_releases()
             deadlines = [e.kv_receiver._next_abort_retry_at for e in entries]
             queue.resolve_deferred_releases()
@@ -432,6 +447,7 @@ def _check_early_rebootstrap(rank, queue, decode):
             return_value=NS(disaggregation_decode_allocation_policy="early"),
         ):
             pre._send_kv_metadata(transfer, ids, 256)
+        assert receiver.c4_deferred_release
         rooms[0, 0] = room
         queue.add(transfer)
         assert window.available_records == 131072 - ((tokens + 255) // 256) * 256
@@ -503,7 +519,7 @@ def _check_early_rebootstrap(rank, queue, decode):
         idle.set()
         return incoming.get(timeout=30)
 
-    def post(frames):
+    def post(frames, flags=0):
         idle.clear()
         incoming.put(frames)
         assert idle.wait(5)
@@ -599,6 +615,11 @@ def _check_early_rebootstrap(rank, queue, decode):
         scheduler = NS(
             req_to_metadata_buffer_idx_allocator=indices,
             clear_pending_chunk_send=Mock(),
+            disagg_prefill_inflight_queue=[],
+            scheduler_stage_metrics=None,
+            attn_tp_cpu_group=dist.group.WORLD,
+            attn_cp_cpu_group=dist.group.WORLD,
+            output_streamer=Mock(),
             token_to_kv_pool_allocator=NS(page_size=256),
         )
         bootstrap = PrefillBootstrapQueue.__new__(PrefillBootstrapQueue)
@@ -626,7 +647,15 @@ def _check_early_rebootstrap(rank, queue, decode):
             SchedulerDisaggregationPrefillMixin.release_aborted_prefill_waiting_req(
                 scheduler, req
             )
-            assert req.metadata_buffer_index == -1 and not req.pending_bootstrap
+            assert scheduler.disagg_prefill_inflight_queue == [req]
+            SchedulerDisaggregationPrefillMixin.process_disagg_prefill_inflight_queue(
+                scheduler
+            )
+            if room in prefill._staging_outstanding:
+                assert req.metadata_buffer_index == 3
+                assert scheduler.disagg_prefill_inflight_queue == [req]
+            else:
+                assert req.metadata_buffer_index == -1 and not req.pending_bootstrap
 
         def drain():
             with patch.object(decode, "release_kv_cache") as release:
@@ -657,6 +686,10 @@ def _check_early_rebootstrap(rank, queue, decode):
                 assert room in prefill._deferred_ack_targets
                 prefill._staging_outstanding.pop(room)
                 prefill._maybe_ack_drained_abort(room)
+                SchedulerDisaggregationPrefillMixin.process_disagg_prefill_inflight_queue(
+                    scheduler
+                )
+                assert req.metadata_buffer_index == -1
             drain()
         assert indices.free.call_count == 8
         check_clean()
@@ -955,6 +988,115 @@ def _check_success_rebootstrap(
         assert pre._new_c4_rebootstrap_room(blocked + 2) == blocked + 3
         manager.clear_deferred_abort_state(blocked)
         manager.request_status.pop(blocked + 1, None)
+
+        # Rank 3 cancels while all four workers still read the source. Exercise
+        # both a late failing peer and a late peer that did not receive ABORT.
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+
+        process = (
+            pf.SchedulerDisaggregationPrefillMixin.process_disagg_prefill_inflight_queue
+        )
+        scheduler.handle_inflight_transfer_failure = lambda src: (
+            pf.SchedulerDisaggregationPrefillMixin.handle_inflight_transfer_failure(
+                scheduler, src
+            )
+        )
+        scheduler.metrics_reporter.enable_metrics = False
+        prefill.disaggregation_mode = pf.DisaggregationMode.PREFILL
+        for late in (3, 0):
+            room = 250 + late
+            req = request(room).req
+            req.bootstrap_host, req.bootstrap_port = "127.0.0.1", 8998
+            req.origin_input_ids = range(32768)
+            req.output_ids = []
+            req.to_finish = None
+            source = intake(publish(req, False), len(req.origin_input_ids))
+            scheduler.disagg_prefill_inflight_queue = [source]
+            indices.free.reset_mock()
+            work = SimpleQueue()
+            prefill.transfer_queues = [work]
+            started, resume = Event(), Event()
+            physical = ["A"]
+            observed = []
+
+            def read_source(*args, **kwargs):
+                started.set()
+                assert resume.wait(20)
+                observed.append((physical[0], source.metadata_buffer_index))
+                return 0
+
+            prefill.send_kvcache = Mock(side_effect=read_source)
+
+            def reuse_page(*args, **kwargs):
+                physical[0] = "B"
+
+            def enqueue(last):
+                prefill.add_transfer_request(
+                    room,
+                    np.arange(64, dtype=np.int32),
+                    slice(0, 64),
+                    last,
+                    aux_index=source.metadata_buffer_index,
+                )
+
+            last = late == 3
+            enqueue(last)
+            assert prefill._staging_outstanding[room] == 1
+            with (
+                ThreadPoolExecutor(max_workers=1) as pool,
+                patch.object(pf, "release_kv_cache", side_effect=reuse_page) as release,
+                patch.object(pf, "get_parallel", return_value=NS(tp_rank=rank)),
+            ):
+                worker = pool.submit(prefill.transfer_worker, work, Mock())
+                try:
+                    assert started.wait(10)
+                    if not last:
+                        enqueue(True)  # Queued behind the reader, must be discarded.
+                    assert prefill._staging_outstanding[room] == (1 if last else 2)
+                    dist.barrier()
+                    if rank == 3:
+                        queue.queue[0].kv_receiver.abort()
+                        assert prefill.request_status[room] == KVPoll.Failed
+                        assert not manager.is_abort_release_safe(room, 1)
+                    assert process(scheduler) == []
+                    assert prefill.request_status[room] == KVPoll.Failed
+                    enqueue(True)
+                    assert prefill._staging_outstanding[room] == (1 if last else 2)
+                    work.put(None)
+                    if rank != late:
+                        resume.set()
+                        worker.result(timeout=10)
+                    assert process(scheduler) == []
+                    assert scheduler.disagg_prefill_inflight_queue == [source]
+                    release.assert_not_called()
+                    indices.free.assert_not_called()
+                    assert room in prefill._early_sender_rooms
+                finally:
+                    resume.set()
+                worker.result(timeout=10)
+                assert observed == [("A", 1)]
+                assert room not in prefill._staging_outstanding
+                # An unconfirmed backend write still owns the source after the
+                # worker returns. Clear the injected fault only in this test.
+                if rank == late:
+                    prefill.poison_deferred_ack_room(room)
+                assert process(scheduler) == []
+                release.assert_not_called()
+                indices.free.assert_not_called()
+                prefill._deferred_ack_poisoned_rooms.discard(room)
+                assert process(scheduler) == [source]
+                assert process(scheduler) == []
+                release.assert_called_once()
+                indices.free.assert_called_once_with(1)
+                assert physical == ["B"]
+                assert not prefill._early_sender_rooms and not prefill.failure_records
+                assert not prefill.request_status and not prefill.transfer_infos
+            with patch.object(decode, "release_kv_cache") as free:
+                assert queue.pop_transferred() == []
+                queue.resolve_deferred_releases()
+                free.assert_called_once()
+            assert window.available_records == 131072
 
 
 def test_c4_failure_is_collective(tmp_path, monkeypatch):

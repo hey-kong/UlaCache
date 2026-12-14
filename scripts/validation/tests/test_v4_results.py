@@ -104,3 +104,29 @@ def test_audit_matches_server_ids_across_rounds_and_separates_warmup(
     assert publications(tmp_path, report, False) == dict(transfers=4, replays=1)
     with pytest.raises(ValueError, match="timed"):
         publications(tmp_path, report, True)
+
+
+@pytest.mark.parametrize(
+    "field,value,error",
+    [("layers", 1, "layer count"), ("room", 101, "Reused"), ("room", 102, "Reused")],
+)
+def test_replay_preserves_layers_and_never_recycles_a_room(
+    tmp_path, field, value, error
+):
+    report = dict(
+        inputs=[dict(key="x", input_ids=[2] * 19)],
+        batch=1,
+        rounds=1,
+        warmup_tokens=0,
+        output_tokens=4,
+        retracts=2,
+        results=[dict(key="x", rid="a", ids=[1, 2, 3, 4], retracts=2)],
+    )
+    receipts(tmp_path, [("a", 0, 19), ("a", 1, 20), ("a", 2, 21)])
+    assert publications(tmp_path, report, True) == dict(transfers=3, replays=2)
+    for path in tmp_path.glob("c4-rank-*.jsonl"):
+        items = list(map(json.loads, path.read_text().splitlines()))
+        items[-1][field] = value  # All owners agree, generation is still distinct.
+        path.write_text("".join(json.dumps(item) + "\n" for item in items))
+    with pytest.raises(ValueError, match=error):
+        publications(tmp_path, report, True)

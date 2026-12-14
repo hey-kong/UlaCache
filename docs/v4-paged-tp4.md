@@ -188,8 +188,10 @@ The checker reports the first differing greedy token. With `--pd-audit` it
 matches each Decode `rid` to the server ID in the greedy client report, even
 when multiple rounds use the same prompt. Each request needs one four-owner
 publication at `retraction_count=0` and one for every subsequent count through
-its reported `retracts`. Prefix lengths start at the prompt length, may stay
-equal or increase, and must leave the boundary token for Decode. Warmup is
+its reported `retracts`. Every replay must keep the original C4 layer count
+and use a room never used by this request, even if the receive generation
+changes. Prefix lengths start at the prompt length, may stay equal or increase,
+and must leave the boundary token for Decode. Warmup is
 checked separately and cannot satisfy `--require-recompute`. Regenerate both
 the candidate report and the receipts if they lack these fields.
 
@@ -293,9 +295,13 @@ This is end-to-end throughput. Report standalone and PD separately.
   without receiving a Prefill request. Before acknowledging drain, P removes
   the failed room, prefix length and transfer record only for a matching
   single destination with separate device page IDs and no active sender.
-  When a Prefill cancellation removes the request from the waiting queue or
-  retires its last chunk, P clears the sender and consumes the local abort
-  reason. Bootstrap and in-flight queues still poll to terminal status.
+* On early Mooncake, P counts queued and active chunks until the worker
+  finishes or skips each one. A failed TP poll stops sends on every rank.
+  P keeps the KV source and metadata slot until a second vote confirms that
+  every rank has drained. Other requests can finish meanwhile. Waiting and
+  partial-prefill cancellations also use this queue for cleanup, with no
+  second client response. A backend write whose completion is unknown keeps
+  both sides pinned. Fence the affected pair before restarting it.
 * The HTTP worker checks receiver ownership and status immediately before
   sending. The same check discards errors after cancellation or success.
   A POST already in flight can still arrive after ABORT. To reject the
@@ -312,8 +318,9 @@ This is end-to-end throughput. Report standalone and PD separately.
 * Aborted transfers hold staging, metadata and native pages until all TP ranks
   confirm remote drain and local completion. Each D rank missing a drain ACK
   retries ABORT for that room at most once per second, keeping its generation
-  and any ACKs already received. Retries skip a busy socket lock and use
-  nonblocking ZMQ sends. A full queue defers that attempt until the next
+  and any ACKs already received. For leased C4 windows, the first ABORT and
+  its retries skip a busy socket lock and use nonblocking ZMQ sends.
+  A full queue defers that attempt until the next
   interval while the lease remains held. This also recovers a lost ACK because P
   rechecks outstanding writes before replying to a duplicate ABORT. A rank
   waiting only for a local event or a peer vote sends no retries. Timeouts
@@ -337,8 +344,12 @@ delayed 503 after room reuse. It runs the P bootstrap thread with simulated
 transport endpoints for eight partial publications and eight waiting-queue
 cancellations, including one outstanding write. A blocked executor tests
 cancellation before POST and after dispatch. The test delivers stale requests
-and duplicate ABORTs after room reuse. It also exercises a saturated local
-ZMQ socket on one D rank with four pending releases.
+and duplicate ABORTs after room reuse. It also exercises four first ABORTs
+and retries on a saturated local ZMQ socket on one D rank. The source lifetime
+test blocks the Mooncake worker during a simulated read, cancels only on rank
+3 and holds either rank 3 or rank 0 back. It verifies that queued chunks are
+discarded, that the worker reads the original data, and that KV and metadata
+are released once after the last rank drains.
 
 For success followed by two consecutive retracts, the test runs the real
 Mooncake transfer worker, Prefill scheduler and bootstrap queue with simulated
@@ -357,5 +368,5 @@ PYTHONPATH="$SG/python:$SG:$SG/test" python -m pytest -q \
   "$unit/test_decode_queue_cleanup.py" "$unit/test_dsv4_retract_rebootstrap.py" \
   "$unit/test_deferred_bootstrap.py" "$unit/test_disaggregation_wire.py" \
   "$unit/test_nixl_deferred_kv_release.py" "$unit/test_mori_deferred_kv_release.py" \
-  "$unit/../managers/test_priority_scheduling_disaggregation.py"
+  "$unit/test_prefill_result_polling.py" "$unit/../managers/test_priority_scheduling_disaggregation.py"
 ```
