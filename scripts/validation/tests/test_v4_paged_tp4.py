@@ -67,8 +67,10 @@ def request(room):
     )
 
 
-def make_window(rank=0, pages=4, writer=None):
-    capacity = NS(maximum_write_record_count=128, logical_record_capacity=9 * 16)
+def make_window(rank=0, pages=4, writer=None, full_pages=8):
+    capacity = NS(
+        maximum_write_record_count=128, logical_record_capacity=(full_pages + 1) * 16
+    )
     binding = NS(
         cache_specification=NS(capacity_plan=capacity), model_layer_indices=(0, 2)
     )
@@ -79,7 +81,7 @@ def make_window(rank=0, pages=4, writer=None):
         bytes_per_page_padded=PAGE_BYTES,
         device="cpu",
     )
-    return PagedC4ReceiveWindow(pool, rank, 8 * 256, pages * 256)
+    return PagedC4ReceiveWindow(pool, rank, full_pages * 256, pages * 256)
 
 
 @pytest.mark.parametrize("tokens", [1, 3, 4, 15, 255, 256, 257, 523, 768])
@@ -148,6 +150,38 @@ def test_lease_exhaustion_drain_and_reentry():
         with pytest.raises(ValueError):
             window.reserve(first, np.array(invalid, np.int32), 512)
     assert window.available_records == 512
+
+
+def test_client_queue_recycles_pages_before_maximum_rebootstrap():
+    window = make_window(pages=512, full_pages=1024)
+    pages = np.arange(1, 513, dtype=np.int32)
+    # Four simultaneous 32K transfers reuse the same logical slots and rooms.
+    previous = None
+    for _ in range(64):
+        batch = [request(i) for i in range(4)]
+        slots = [
+            window.reserve(req, chunk, 32768)
+            for req, chunk in zip(batch, np.split(pages, 4))
+        ]
+        assert sorted(np.concatenate(slots).tolist()) == list(range(512))
+        assert window.available_records == 0
+        if previous is not None:
+            with pytest.raises(ValueError, match="Stale"):
+                window.publish(previous)
+        with pytest.raises(BufferError):
+            window.reserve(request(4), pages + 512, 131071)
+        for i in (1, 3, 0, 2):
+            window.retire(batch[i], transport_quiesced=True)
+        previous = batch[0]
+    replay = request(0)
+    replay.is_rebootstrap = True
+    window.reserve(replay, pages, 131071)
+    with pytest.raises(ValueError, match="Stale"):
+        window.retire(previous, transport_quiesced=True)
+    assert window.available_records == 0
+    window.retire(replay, transport_quiesced=True)
+    assert window.available_records == 131072
+    window.require_retired()
 
 
 def test_actual_mooncake_chunk_addresses(srt):
@@ -269,11 +303,9 @@ def test_profile_tp4_and_pd_guards(srt):
         assert ("ULACACHE_CONFIGURATION" in env) == (role in ("serve", "receiver"))
         if role != "router":
             assert cmd[cmd.index("--attn-dp-size") + 1] == "1"
-            assert cmd[cmd.index("--context-length") + 1] == (
-                "4230" if role == "prefill" else "4226"
-            )
+            assert cmd[cmd.index("--context-length") + 1] == "131072"
         if role == "receiver":
-            assert env["ULACACHE_C4_RECEIVE_TOKENS"] == "16384"
+            assert env["ULACACHE_C4_RECEIVE_TOKENS"] == "131072"
             configure_native_launch(cfg, cmd[3:], env)
             for bad in (
                 ["--attn-dp-size", "4"],
@@ -289,7 +321,7 @@ def test_profile_tp4_and_pd_guards(srt):
                 configure_native_launch(cfg, cmd[3:], {})
     for bad in (
         ["--receive-tokens", "4096"],
-        ["--requests", "5"],
+        ["--requests", "0"],
         ["--gpus", "1,2,3,3"],
     ):
         with pytest.raises(ValueError):
@@ -645,3 +677,211 @@ def test_per_rank_receipts_and_greedy_comparison(monkeypatch, tmp_path):
     (tmp_path / "c4-rank-3.jsonl").write_text("")
     with pytest.raises(ValueError, match="Inconsistent"):
         check["publications"](tmp_path, report, True)
+
+
+@pytest.mark.parametrize("requests", [5, 16, 37, 64, 128, 256])
+def test_paged_server_batch_is_independent_of_ingress(requests):
+    from ulacache.storage.capacity import CacheMemoryBudget
+    from ulacache.storage.v4_capacity import C4Capacity, align
+
+    argv = ["receiver", "--max-running-requests", str(requests)]
+    cmd, env = CLI["launch"](CLI["parse"](argv))
+    q = align(requests, 4)
+    assert cmd[cmd.index("--cuda-graph-max-bs-decode") + 1] == str(q)
+    assert env["ULACACHE_C4_RECEIVE_TOKENS"] == "131072"
+    eager, _ = CLI["launch"](CLI["parse"](argv + ["--eager"]))
+    assert "--cuda-graph-max-bs-decode" not in eager
+    assert eager[eager.index("--cuda-graph-backend-decode") + 1] == "disabled"
+    layout = C4Capacity(
+        requests,
+        131072,
+        q,
+        512,
+        4096,
+        8192,
+        20,
+        PAGE_BYTES,
+        132,
+        100,
+        2 << 30,
+        131072,
+        2 << 30,
+        1 << 30,
+    )
+    minimum = layout.minimum_device
+    assert minimum // 4 >= 4 * max(q * 513, 8192) + 16
+    assert layout.exported >= q * 513
+    usage = layout.usage(minimum, 256)
+    assert usage.host_bytes == 20 * (512 + 1) * PAGE_BYTES
+    exact = CacheMemoryBudget(usage.device_bytes, usage.host_bytes)
+    plan = layout.plan(exact)
+    assert plan.device_token_capacity_per_owner == minimum
+    assert plan.host_token_capacity_per_owner == 256
+    assert plan.usable_history_token_capacity(256) == 4 * (minimum + 256) - 256
+    for delta_gpu, delta_host in [(1, 0), (0, 1)]:
+        with pytest.raises(ValueError):
+            layout.plan(
+                CacheMemoryBudget(
+                    usage.device_bytes - delta_gpu, usage.host_bytes - delta_host
+                ),
+                device=minimum,
+                host=256,
+            )
+    with pytest.raises(ValueError):
+        layout.plan(exact, device=minimum - 256, host=256)
+    with pytest.raises(ValueError):
+        CLI["launch"](CLI["parse"](argv + ["--receive-tokens", "130816"]))
+
+
+def test_profile_uses_limiting_rank_and_binds_native_history(srt, monkeypatch):
+    import ulacache.storage.buffers as buffers
+    from sglang.srt.ulacache.model_configuration import load_model_configuration
+    from sglang.srt.ulacache.native_cache_admission import (
+        install_native_paged_admission,
+    )
+
+    class Native:
+        requested_max_running_requests_per_worker = 37
+        swa_cap_tokens = 16384
+        _unified = is_speculative = False
+        c4_shrink_factor = 1
+        context_len = 131072
+        indexer_bytes_per_token = 132
+        bytes_per_swa_token = 65536
+        disaggregation_mode = "decode"
+
+        def __init__(self, builder):
+            pass
+
+        def num_layers(self, ratio):
+            return 20
+
+        def _get_paged_kv_bytes_per_token(self, ratio):
+            return PAGE_BYTES / 64
+
+        def _compressed_bytes_per_full_token(self, ratio):
+            return 6.75
+
+        def _get_swa_fixed_bytes(self):
+            return self.swa_cap_tokens * self.bytes_per_swa_token
+
+        def _get_c128_state_fixed_bytes(self, n):
+            return n * 2**20
+
+        def calculate_pool_sizes(self, available_bytes, page_size):
+            raise AssertionError("Unexpected fallback")
+
+        def calculate_pool_sizes_from_max_tokens(self, n, page_size):
+            return n
+
+    graph = NS(
+        decode=NS(backend="full", bs=[4, 16, 44]), prefill=NS(backend="disabled")
+    )
+    parallel = NS(attn_tp_group=NS(cpu_group=object()), attn_tp_size=4, attn_tp_rank=0)
+    schedule = NS(
+        chunked_prefill_size=8192,
+        max_prefill_tokens=8192,
+        disable_overlap_schedule=True,
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.runtime_context",
+        NS(
+            get_parallel=lambda: parallel,
+            get_schedule=lambda: schedule,
+            get_exec=lambda: NS(graph=NS(cuda_graph_config=graph)),
+        ),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.model_executor.pool_configurator",
+        NS(DSV4PoolConfigurator=Native),
+    )
+    monkeypatch.setattr(
+        buffers,
+        "validate_host_allocation_headroom",
+        lambda _: dict(available_bytes=80 << 30, reserve_bytes=8 << 30),
+    )
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda _: 4)
+
+    def reduce(t, op, group):
+        assert (
+            op == torch.distributed.ReduceOp.MIN
+            and group is parallel.attn_tp_group.cpu_group
+        )
+        assert t.tolist() == [21 << 30, 18 << 30]
+        t[0] = 16 << 30
+
+    monkeypatch.setattr(torch.distributed, "all_reduce", reduce)
+    for key in os.environ.copy():
+        if key.startswith("ULACACHE_C4_"):
+            monkeypatch.delenv(key)
+    monkeypatch.setenv("ULACACHE_C4_RECEIVE_TOKENS", "131072")
+    monkeypatch.setenv("ULACACHE_C4_HBM_BYTES", str(21 << 30))
+    install_native_paged_admission(load_model_configuration(CLI["PROFILE"]).pool)
+    builder = NS(is_draft_worker=False)
+    native = Native(builder)
+    n = native.calculate_pool_sizes(22 << 30, 256)
+    bound = builder._ulacache_paged_configuration
+    assert bound.maximum_padded_query_count == 44
+    assert bound.maximum_write_record_count == 8192
+    assert bound.allocation_plan.memory_budget.device_bytes == 16 << 30
+    assert n == bound.allocation_plan.usable_history_token_capacity(256)
+    assert native.calculate_pool_sizes_from_max_tokens(n, 256) == n
+    with pytest.raises(ValueError, match="resize"):
+        native.calculate_pool_sizes_from_max_tokens(n - 256, 256)
+    monkeypatch.setenv("ULACACHE_C4_RECEIVE_TOKENS", "4096")
+    with pytest.raises(ValueError, match="full page-aligned"):
+        native.calculate_pool_sizes(22 << 30, 256)
+
+
+def test_replay_publishes_live_count_before_peer_reads(srt):
+    from contextlib import nullcontext
+    from sglang.srt.ulacache.native_paged_pool import publish_c4_replay
+
+    class Proxy:
+        def __init__(self, tensors):
+            self.tensors = tensors
+
+    execute = methods(
+        srt / "model_executor/runner/decode_cuda_graph_runner.py",
+        "DecodeCudaGraphRunner",
+        "execute",
+        FlowKVSharedIndexAdapter=type(None),
+        device_timer_ctx=lambda *_: nullcontext(),
+        envs=NS(SGLANG_LOG_DECODE_GRAPH_KEY=NS(get=lambda: False)),
+        SharedReadEnds=NS(PRE_REPLAY=1, IN_REPLAY=2, POST_REPLAY=3),
+        LogitsProcessorOutput=type(None),
+        PPProxyTensors=Proxy,
+    )["execute"]
+    active = torch.tensor([40], dtype=torch.int32)
+    cache = NS(active_query_count_tensor=active)
+    pool = NS(prepare_c4_graph_replay=lambda a, p: publish_c4_replay(cache, a, p, 40))
+    seen = []
+
+    def load(batch, _):
+        runner.raw_bs = batch.batch_size
+        runner.bs = batch.padded
+
+    def replay(key, batch):
+        assert active.item() == batch.batch_size
+        seen.append((active.item(), batch.padded))
+        return Proxy({})
+
+    runner = NS(
+        model_runner=NS(token_to_kv_pool=pool, device_timer=None),
+        _resolve_shared_read_ends=lambda *_: None,
+        _replay_attn_backend=lambda: None,
+        backend=NS(replay_session=nullcontext, replay=replay),
+        _replay_graph_key=0,
+        load_batch=load,
+        _process_output_after_replay=lambda out, fb: out,
+    )
+    batches = [(37, 40), (1, 4), (0, 4), (5, 8), (37, 40)]
+    for n, p in batches:
+        execute(runner, NS(forward_mode=NS(name="DECODE"), batch_size=n, padded=p))
+    assert seen == batches
+    for n, p in [(-1, 4), (5, 4), (1, 44)]:
+        with pytest.raises(ValueError, match="padded"):
+            publish_c4_replay(cache, n, p, 40)
+    assert active.item() == 37

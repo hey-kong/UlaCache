@@ -4535,10 +4535,18 @@ index 488fa72667dd7990735c44840cf4750c9bc1b019..f13c6a77d12ca6c9373cf61cc8a106a2
          tp_cache_group=get_dp_tp_group().cpu_group,
          attn_cp_cache_group=parallel.attn_cp_group.cpu_group,
 diff --git a/python/sglang/srt/mem_cache/kv_cache_configurator.py b/python/sglang/srt/mem_cache/kv_cache_configurator.py
-index f49dd58f7e44be89472920f6b78e45dc5abdfdc3..f53b1854ffd7c093ccd03fa7b0f3e53a37eb35f9 100644
+index f49dd58f7e44be89472920f6b78e45dc5abdfdc3..f7bc158eeb15d432160d124878d9f54c64fff4bd 100644
 --- a/python/sglang/srt/mem_cache/kv_cache_configurator.py
 +++ b/python/sglang/srt/mem_cache/kv_cache_configurator.py
-@@ -460,8 +460,15 @@ class KVCacheConfigurator:
+@@ -335,6 +335,7 @@ class KVCacheConfigurator:
+     kv_shard_group: Optional[GroupCoordinator] = field(init=False)
+     is_hybrid_swa_mtp_draft: bool = field(init=False)
+     draft_swa_full_capacity: bool = field(init=False)
++    _ulacache_paged_configuration: Any = field(init=False, default=None, repr=False)
+ 
+     def __post_init__(self) -> None:
+         self.mambaish_config = mambaish_config(self.model_config)
+@@ -460,8 +461,15 @@ class KVCacheConfigurator:
              f"avail mem={get_available_gpu_memory(self.device, self.gpu_id):.2f} GB"
          )
  
@@ -4555,7 +4563,7 @@ index f49dd58f7e44be89472920f6b78e45dc5abdfdc3..f53b1854ffd7c093ccd03fa7b0f3e53a
              max_running_requests=sizes.max_running_requests,
              full_max_total_num_tokens=sizes.full_max_total_num_tokens,
              swa_max_total_num_tokens=swa_max_total_num_tokens,
-@@ -1628,6 +1635,9 @@ class KVCacheConfigurator:
+@@ -1628,6 +1636,9 @@ class KVCacheConfigurator:
          # selected by swapping in the PageMajorMHATokenToKVPool subclass. The
          # default keeps upstream's per-layer layout. The Mamba state pool is routed
          # separately via `mamba_envelope_layout` on the req-to-token pool above.
@@ -4565,7 +4573,7 @@ index f49dd58f7e44be89472920f6b78e45dc5abdfdc3..f53b1854ffd7c093ccd03fa7b0f3e53a
          enable_page_major = self._page_major_enabled()
          mha_pool_class = self._resolve_kv_pool_class(
              kind="mha",
-@@ -1763,6 +1773,7 @@ class KVCacheConfigurator:
+@@ -1763,6 +1774,7 @@ class KVCacheConfigurator:
          c4_state_dtype: Optional[torch.dtype],
          c128_state_dtype: Optional[torch.dtype],
          req_to_token_pool: ReqToTokenPool,
@@ -4573,7 +4581,7 @@ index f49dd58f7e44be89472920f6b78e45dc5abdfdc3..f53b1854ffd7c093ccd03fa7b0f3e53a
      ) -> KVCache:
          swa_page_size = get_schedule().page_size
          if not _is_npu:
-@@ -1793,7 +1804,7 @@ class KVCacheConfigurator:
+@@ -1793,7 +1805,7 @@ class KVCacheConfigurator:
              pool_cls = DSV4NPUTokenToKVPool
              kv_layout_kwargs = {}
          else:
@@ -4582,7 +4590,7 @@ index f49dd58f7e44be89472920f6b78e45dc5abdfdc3..f53b1854ffd7c093ccd03fa7b0f3e53a
              kv_layout, compressed_kv_layout = select_dsv4_kv_layout()
              kv_layout_kwargs = dict(
                  kv_layout=kv_layout, compressed_kv_layout=compressed_kv_layout
-@@ -2054,6 +2065,17 @@ class KVCacheConfigurator:
+@@ -2054,6 +2066,17 @@ class KVCacheConfigurator:
              pool_kwargs["layer_shard_size"] = dsa_cp_layer_shard_size
          else:
              PoolCls = dsa_pool_class
@@ -4600,7 +4608,7 @@ index f49dd58f7e44be89472920f6b78e45dc5abdfdc3..f53b1854ffd7c093ccd03fa7b0f3e53a
          if self.loc_space_scale > 1:
              pool_kwargs["dcp_replicated"] = True
          if _should_elide_dsa_index_k(is_draft_worker=self.is_draft_worker):
-@@ -2485,6 +2507,21 @@ class KVCacheConfigurator:
+@@ -2485,6 +2508,21 @@ class KVCacheConfigurator:
          token_to_kv_pool_allocator: Optional[BaseTokenToKVPoolAllocator],
      ) -> BaseTokenToKVPoolAllocator:
          # Initialize token_to_kv_pool_allocator
@@ -5036,7 +5044,7 @@ index 4efd2fda8a011cd9be75b5ba0fa0f064a5c0aff9..92fe9a09b0dd02d65f28daa1154b4072
          return DSV4PoolConfigurator(kvc)
      if kvc.is_hybrid_swa:
 diff --git a/python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py b/python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py
-index 321379c5a44308e3fe9c141d1aa3a034788dd07a..12cfe2f577051337e04250d92984a2cb58677e94 100644
+index 321379c5a44308e3fe9c141d1aa3a034788dd07a..91479d994c69cded88380c9b332f4a32c3bc179e 100644
 --- a/python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py
 +++ b/python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py
 @@ -119,6 +119,8 @@ from sglang.srt.utils.profile_utils import (
@@ -5088,6 +5096,17 @@ index 321379c5a44308e3fe9c141d1aa3a034788dd07a..12cfe2f577051337e04250d92984a2cb
          timer_ctx = device_timer_ctx(
              self.model_runner.device_timer, forward_batch.forward_mode.name.lower()
          )
+@@ -1608,6 +1629,10 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
+         )
+         with timer_ctx, self.backend.replay_session():
+             self.load_batch(forward_batch, pp_proxy_tensors)
++            # Replay skips the Python forward. Export and peer lookup read a
++            # stable device scalar, which must reflect this batch, not capture.
++            if prepare_c4 := getattr(pool, "prepare_c4_graph_replay", None):
++                prepare_c4(self.raw_bs, self.bs)
+             if envs.SGLANG_LOG_DECODE_GRAPH_KEY.get():
+                 logger.info(
+                     "Decode graph replay: worker=%s key_size=%s (%s) mode=%s raw_bs=%d%s",
 diff --git a/python/sglang/srt/models/deepseek_common/attention_forward_methods/forward_mha.py b/python/sglang/srt/models/deepseek_common/attention_forward_methods/forward_mha.py
 index a625079f5101802b138ceb86c51f2068c7ee96df..ec1fe558f91ed26922a67ea0d9f9bfa2cad9ea88 100644
 --- a/python/sglang/srt/models/deepseek_common/attention_forward_methods/forward_mha.py
@@ -9565,10 +9584,10 @@ index 0000000000000000000000000000000000000000..fcb0f0479bb11186edca3b0cceb572d6
 +    return _owner_binding
 diff --git a/python/sglang/srt/ulacache/native_cache_admission.py b/python/sglang/srt/ulacache/native_cache_admission.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..1608eba0b0e0644bcf5df04276c25803bd13f56c
+index 0000000000000000000000000000000000000000..69dbbafc828ebdb7d2cea4a1aaa7c7307dd02ac9
 --- /dev/null
 +++ b/python/sglang/srt/ulacache/native_cache_admission.py
-@@ -0,0 +1,169 @@
+@@ -0,0 +1,259 @@
 +"""Bind one logical history namespace to the original native pool sizing APIs."""
 +
 +
@@ -9582,19 +9601,27 @@ index 0000000000000000000000000000000000000000..1608eba0b0e0644bcf5df04276c25803
 +
 +
 +def _install_native_history_admission(configurator_type, *, total_token_capacity,
-+                                      validate_memory_budget, matches_target):
++                                      validate_memory_budget, matches_target, profile=None):
 +    original_init = configurator_type.__init__
 +    original_size = configurator_type.calculate_pool_sizes
 +    original_token_size = configurator_type.calculate_pool_sizes_from_max_tokens
 +
 +    def initialize(self, configurator, *args, **kwargs):
 +        original_init(self, configurator, *args, **kwargs)
++        if profile is not None:
++            self._ulacache_builder = configurator
 +        self._ulacache_history_target = (
 +            not configurator.is_draft_worker and matches_target(configurator))
 +
 +    def calculate(self, available_bytes, page_size):
 +        if not self._ulacache_history_target:
 +            return original_size(self, available_bytes, page_size)
++        if profile is not None:
++            bound = profile(self, available_bytes, page_size)
++            self._ulacache_builder._ulacache_paged_configuration = bound
++            usable = bound.allocation_plan.usable_history_token_capacity(page_size)
++            self._ulacache_history_capacity = usable + page_size
++            return original_token_size(self, usable, page_size)
 +        validate_memory_budget(available_bytes)
 +        capacity = total_token_capacity() if callable(total_token_capacity) else total_token_capacity
 +        if capacity <= page_size or capacity % page_size:
@@ -9603,7 +9630,8 @@ index 0000000000000000000000000000000000000000..1608eba0b0e0644bcf5df04276c25803
 +
 +    def calculate_from_tokens(self, max_total_num_tokens, page_size):
 +        if self._ulacache_history_target:
-+            capacity = total_token_capacity() if callable(total_token_capacity) else total_token_capacity
++            capacity = (self._ulacache_history_capacity if profile is not None else
++                total_token_capacity() if callable(total_token_capacity) else total_token_capacity)
 +            if max_total_num_tokens != capacity - page_size:
 +                raise ValueError('Native token constraints cannot resize the declared cache allocation plan')
 +        return original_token_size(self, max_total_num_tokens, page_size)
@@ -9635,10 +9663,91 @@ index 0000000000000000000000000000000000000000..1608eba0b0e0644bcf5df04276c25803
 +        matches_target=lambda configurator: is_deepseek_dsa(configurator.model_config.hf_config))
 +
 +
++def profile_paged_c4(configuration, native, available_bytes, page_size):
++    """Resolve one identical plan after weight loading, before allocating any KV."""
++    import logging
++    import math
++    import os
++    from dataclasses import replace
++
++    import torch
++    import torch.distributed as dist
++    from sglang.srt.runtime_context import get_exec, get_parallel, get_schedule
++    from ulacache.storage.buffers import validate_host_allocation_headroom
++    from ulacache.storage.capacity import CacheMemoryBudget
++    from ulacache.storage.v4_capacity import C4Capacity, align
++
++    parallel = get_parallel()
++    group = parallel.attn_tp_group.cpu_group
++    requests = native.requested_max_running_requests_per_worker
++    graph = get_exec().graph.cuda_graph_config
++    if (page_size != 256 or not requests or native.swa_cap_tokens is None
++            or native._unified or native.c4_shrink_factor != 1 or native.is_speculative
++            or parallel.attn_tp_size != 4 or dist.get_world_size(group) != 4
++            or not get_schedule().disable_overlap_schedule
++            or graph.prefill.backend != 'disabled' or graph.decode.backend not in ('disabled', 'full')):
++        raise ValueError('C4 profiling requires ordinary TP4, capped SWA, disabled overlap, eager prefill and fixed concurrency')
++
++    def setting(name, default=None):
++        value = os.getenv('ULACACHE_C4_' + name)
++        return int(value) if value is not None else default
++
++    # SGLang has already subtracted model allocations and mem-fraction-static
++    # slack. Never let an operator override increase this post-load budget.
++    host = validate_host_allocation_headroom(0)
++    host_free = host['available_bytes'] - host['reserve_bytes']
++    budgets = torch.tensor([min(available_bytes, setting('HBM_BYTES', available_bytes)),
++        min(host_free, setting('HOST_BYTES', host_free)) // 4], dtype=torch.int64, device='cpu')
++    dist.all_reduce(budgets, op=dist.ReduceOp.MIN, group=group)
++    budget = CacheMemoryBudget(*budgets.tolist())
++    capture = graph.decode.backend == 'full'
++    queries = align(requests, 4)
++    if capture:
++        queries = max(queries, max(graph.decode.bs or [0]))
++    # V4's compressor metadata has one entry per input token, including
++    # non-completing positions. Reserve full token counts for the native writer.
++    writes = max(configuration.maximum_write_record_count, queries,
++        get_schedule().chunked_prefill_size or 0, get_schedule().max_prefill_tokens or 0)
++    receive_tokens = setting('RECEIVE_TOKENS', 0) if native.disaggregation_mode == 'decode' else 0
++    if native.disaggregation_mode == 'decode' and not receive_tokens:
++        raise ValueError('Decode requires an explicit C4 receive window')
++    geometry = C4Capacity(
++        requests=requests, context=native.context_len, queries=queries,
++        topk=configuration.maximum_selected_records, writes=writes,
++        prefill_rows=configuration.maximum_prefill_record_count,
++        layers=native.num_layers(4), page_bytes=round(64 * native._get_paged_kv_bytes_per_token(4)),
++        index_bytes_per_row=native.indexer_bytes_per_token,
++        c128_bytes_per_token=native.num_layers(128) * native._compressed_bytes_per_full_token(128),
++        swa_and_state_bytes=math.ceil(native._get_swa_fixed_bytes()
++            + native._get_c128_state_fixed_bytes(requests) + 256 * native.bytes_per_swa_token),
++        receive_tokens=receive_tokens,
++        graph_bytes=setting('GRAPH_BYTES', 2 << 30) if capture else 0,
++        communication_bytes=setting('COMMUNICATION_BYTES', 1 << 30))
++    plan = geometry.plan(budget, device=setting('DEVICE_TOKENS'), host=setting('HOST_TOKENS'),
++        device_floor=configuration.device_full_token_capacity, host_floor=configuration.host_full_token_capacity)
++    device = plan.device_token_capacity_per_owner
++    cpu = plan.host_token_capacity_per_owner
++    logging.getLogger(__name__).info(
++        'UlaCache TP4 C4 preflight rank=%d queries=%d writes=%d plan=%s bytes=%s',
++        parallel.attn_tp_rank, queries, writes, plan, geometry.breakdown(device, cpu))
++    return replace(configuration, device_full_token_capacity=device, host_full_token_capacity=cpu,
++        maximum_write_record_count=writes, maximum_padded_query_count=queries, allocation_plan=plan)
++
++
 +def install_native_paged_admission(configuration):
 +    from sglang.srt.model_executor.pool_configurator import DSV4PoolConfigurator
 +
 +    plan = configuration.allocation_plan
++    if getattr(configuration, 'profile_c4_capacity', False):
++        if (plan is not None or configuration.storage_owner_count != 4
++                or configuration.managed_compression_ratios != (4,)
++                or not configuration.reuse_attention_workspaces
++                or not configuration.maximum_prefill_record_count):
++            raise ValueError('C4 profiling requires the shared TP4 paged configuration')
++        _install_native_history_admission(DSV4PoolConfigurator, total_token_capacity=None,
++            validate_memory_budget=None, matches_target=lambda configurator: True,
++            profile=lambda native, available, page: profile_paged_c4(configuration, native, available, page))
++        return
 +    if plan is None:
 +        _install_native_history_admission(DSV4PoolConfigurator,
 +            total_token_capacity=lambda: _configured_owner_capacity(configuration,
@@ -11502,10 +11611,10 @@ index 0000000000000000000000000000000000000000..8dd4ac5801e20375f681105935af9752
 +    runpy.run_module('sglang.launch_server', run_name='__main__')
 diff --git a/python/sglang/srt/ulacache/native_paged_pool.py b/python/sglang/srt/ulacache/native_paged_pool.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..ee54aaa74dd6556a3e3e6c60df037e4e20f262b3
+index 0000000000000000000000000000000000000000..b1fd84e09981f780cb157fc152ceeb7416ec6d91
 --- /dev/null
 +++ b/python/sglang/srt/ulacache/native_paged_pool.py
-@@ -0,0 +1,393 @@
+@@ -0,0 +1,421 @@
 +"""Bind native compressed MLA pools to independent paged cache handles."""
 +
 +from dataclasses import dataclass, replace
@@ -11536,6 +11645,7 @@ index 0000000000000000000000000000000000000000..ee54aaa74dd6556a3e3e6c60df037e4e
 +    distributed_indexer: bool = True
 +    prepare_in_parallel: bool = False
 +    reuse_attention_workspaces: bool = False
++    profile_c4_capacity: bool = False
 +
 +
 +def validate_c4_owners(configuration, parallel, *, group_rank=None, speculative_algorithm=None):
@@ -11554,6 +11664,13 @@ index 0000000000000000000000000000000000000000..ee54aaa74dd6556a3e3e6c60df037e4e
 +            or configuration.native_selections_replicated
 +            or speculative_algorithm is not None):
 +        raise ValueError('Shared C4 requires ordinary target-only attention TP4 and four striped owners')
++
++
++def publish_c4_replay(cache, active, padded, capacity):
++    """Publish on the replay stream, outside the captured model forward."""
++    if not 0 <= active <= padded <= capacity:
++        raise ValueError('C4 replay exceeds the padded owner workspace')
++    cache.active_query_count_tensor.fill_(active)
 +
 +
 +def bind_c4_receiver(pool, configuration):
@@ -11714,6 +11831,21 @@ index 0000000000000000000000000000000000000000..ee54aaa74dd6556a3e3e6c60df037e4e
 +                if self.native_paged_tiers.get(4) is None:
 +                    raise ValueError('Managed C4 requires a separate paged KV tier')
 +                bind_c4_receiver(self, configuration)
++                if configuration.profile_c4_capacity:
++                    import logging
++                    tier = self.native_paged_tiers[4]
++                    inventory = tier.memory_cache.get_memory_inventory()
++                    logging.getLogger(__name__).info(
++                        'UlaCache C4 allocated rank=%d device_bytes=%d pinned_cache_bytes=%d '
++                        'gather_bytes=%d workspace_count=%d',
++                        get_parallel().attn_tp_rank, sum(tier.get_device_storage_inventory().values()),
++                        inventory['cpu_kv_bytes'], inventory['gpu_resident_attention_bytes'],
++                        inventory['resident_attention_workspace_count'])
++
++        def prepare_c4_graph_replay(self, active, padded):
++            if configuration.profile_c4_capacity:
++                publish_c4_replay(self.native_paged_tiers[4].memory_cache,
++                    active, padded, configuration.maximum_padded_query_count)
 +
 +        def get_contiguous_buf_infos(self):
 +            native = super().get_contiguous_buf_infos()
@@ -11858,6 +11990,11 @@ index 0000000000000000000000000000000000000000..ee54aaa74dd6556a3e3e6c60df037e4e
 +            bounded = replace(configuration, storage_owner_count=owners,
 +                maximum_prefill_record_count=(configuration.maximum_prefill_record_count
 +                    or min(configuration.device_full_token_capacity, self.model_config.context_len)))
++            if configuration.profile_c4_capacity:
++                bounded = self._ulacache_paged_configuration
++                if (bounded is None or kwargs['max_running_requests'] > bounded.maximum_padded_query_count
++                        or kwargs['full_max_total_num_tokens'] != bounded.allocation_plan.usable_history_token_capacity(256)):
++                    raise ValueError('V4 allocation no longer matches the profiled TP4 plan')
 +            group = None
 +            if owners > 1:
 +                group = get_parallel().attn_tp_group.cpu_group
@@ -16373,7 +16510,7 @@ index 0000000000000000000000000000000000000000..0211afcdfa9d339e72dbc216a214e1da
 +    ModelRunner.forward = forward
 diff --git a/python/sglang/srt/ulacache/v0522_dpa.py b/python/sglang/srt/ulacache/v0522_dpa.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..db3f8f3cff0b402dae3d192853eed04e9bfa6643
+index 0000000000000000000000000000000000000000..3f3407ec87c4bd47416da857582dedce503bf1d6
 --- /dev/null
 +++ b/python/sglang/srt/ulacache/v0522_dpa.py
 @@ -0,0 +1,452 @@
@@ -16395,7 +16532,7 @@ index 0000000000000000000000000000000000000000..db3f8f3cff0b402dae3d192853eed04e
 +
 +FRAMEWORK_COMMIT = 'baa9befa381511cd4d56f83980951e5a45fffc6d'
 +PARENT_FILES = {'sglang.srt.mem_cache.memory_pool': 'ce1ea806071a289753675b5d5b56e3804c9658183817dfa7272dfb1899907c03',
-+ 'sglang.srt.mem_cache.kv_cache_configurator': '450810e8050ab37fdb2008fa1dffa83eee9269e01fdc3d6017113a5abd3b420d',
++ 'sglang.srt.mem_cache.kv_cache_configurator': '4aef912f60ccdb8c8676f92953af216629e765bd8542ff93c56aa12805de9886',
 + 'sglang.srt.mem_cache.allocator.paged': 'b5889350d3d2b7d67cf4b119f1a963743d467274c8d0fca05c5bffe64d2c96b2',
 + 'sglang.srt.model_executor.pool_configurator': 'f7f29aef4a5a78b0a2538be1fdbd5e22e8b85cbcdefc9dc9735a0da1f437ed36',
 + 'sglang.srt.runtime_context': '1b4e9cc6d9afa941d7d4619dab1f434a5b83072fe60f165008e68c3740e54aab',

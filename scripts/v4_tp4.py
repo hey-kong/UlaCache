@@ -1,6 +1,7 @@
 """Launch matching DeepSeek-V4-Flash controls, paged TP4 or Mooncake PD."""
 
 import argparse
+import math
 import os
 from pathlib import Path
 import shlex
@@ -15,7 +16,8 @@ def parse(argv=None):
         "role", choices=["plain", "serve", "prefill", "receiver", "router"]
     )
     parser.add_argument(
-        "--model-path", default=os.getenv("MODEL_PATH", "deepseek-ai/DeepSeek-V4-Flash")
+        "--model-path",
+        default=os.getenv("MODEL_PATH", "deepseek-ai/DeepSeek-V4-Flash-0731"),
     )
     parser.add_argument("--gpus", default=None)
     parser.add_argument("--host", default="127.0.0.1")
@@ -26,11 +28,30 @@ def parse(argv=None):
     parser.add_argument("--d-port", type=int, default=32000)
     parser.add_argument("--bootstrap", type=int, default=8998)
     parser.add_argument("--ib", default=os.getenv("IB_DEVICE"))
-    parser.add_argument("--requests", type=int, default=4)
-    parser.add_argument("--input", type=int, default=4096)
-    parser.add_argument("--output", type=int, default=128)
-    parser.add_argument("--chunk", type=int, default=1024)
+    parser.add_argument(
+        "--max-running-requests", "--requests", dest="requests", type=int, default=16
+    )
+    parser.add_argument("--context-length", type=int, default=131072)
+    parser.add_argument("--input", type=int, default=32768)
+    parser.add_argument("--output", type=int, default=8192)
+    parser.add_argument(
+        "--chunked-prefill-size", "--chunk", dest="chunk", type=int, default=4096
+    )
+    parser.add_argument("--mem-fraction-static", type=float, default=0.85)
+    parser.add_argument("--eager", action="store_true")
     parser.add_argument("--receive-tokens", type=int)
+    parser.add_argument("--device-tokens-per-owner", type=int)
+    parser.add_argument("--host-tokens-per-owner", type=int)
+    parser.add_argument(
+        "--hbm-budget-gib", type=float, help="Cap the post-weight KV budget per GPU"
+    )
+    parser.add_argument(
+        "--host-budget-gib",
+        type=float,
+        help="Cap pinned cache and ingress across four owners",
+    )
+    parser.add_argument("--graph-reserve-gib", type=float, default=2)
+    parser.add_argument("--communication-reserve-gib", type=float, default=1)
     parser.add_argument("--dry-run", action="store_true")
     return parser.parse_args(argv)
 
@@ -56,12 +77,23 @@ def launch(args):
             ],
             {},
         )
-    if not 1 <= args.requests <= 4 or min(args.input, args.output) < 1:
-        raise ValueError("This profile supports 1–4 requests and positive token counts")
-    if args.chunk % 256 or not 256 <= args.chunk <= 8192:
+    if (
+        min(args.requests, args.input, args.output) < 1
+        or not 0 < args.mem_fraction_static < 1
+    ):
         raise ValueError(
-            "Prefill chunks must be whole pages within the C4 writer bound"
+            "Use positive request and token counts and a memory fraction between 0 and 1"
         )
+    if args.context_length < args.input + args.output + 6:
+        raise ValueError(
+            "Context needs room for prompt, output and prefill recomputation guards"
+        )
+    if args.chunk % 256 or not 256 <= args.chunk <= args.context_length:
+        raise ValueError("Prefill chunks must fit the context in whole pages")
+    if (args.requests + 1) * args.context_length >= 2**31:
+        raise ValueError("Request table exceeds int32 indexing")
+    graph = not args.eager and role != "prefill"
+    padded = (args.requests + 3) // 4 * 4
     gpus = args.gpus or ("4,5,6,7" if role == "receiver" else "0,1,2,3")
     ids = [int(item) for item in gpus.split(",")]
     if len(ids) != 4 or len(set(ids)) != 4 or min(ids) < 0:
@@ -74,8 +106,33 @@ def launch(args):
     paged = role in ("serve", "receiver")
     if paged:
         env["ULACACHE_CONFIGURATION"] = str(PROFILE)
+        device, host = args.device_tokens_per_owner, args.host_tokens_per_owner
+        if device is not None or host is not None:
+            if (
+                device is None
+                or host is None
+                or min(device, host) < 256
+                or device % 256
+                or host % 256
+                or (device + host) * 4 >= 2**31
+            ):
+                raise ValueError(
+                    "Specify both owner capacities as positive multiples of 256"
+                )
+            env.update(
+                ULACACHE_C4_DEVICE_TOKENS=str(device), ULACACHE_C4_HOST_TOKENS=str(host)
+            )
+        for key, gib in (
+            ("HBM", args.hbm_budget_gib),
+            ("HOST", args.host_budget_gib),
+            ("GRAPH", args.graph_reserve_gib),
+            ("COMMUNICATION", args.communication_reserve_gib),
+        ):
+            if gib is not None:
+                if not math.isfinite(gib) or gib <= 0:
+                    raise ValueError(f"Use a positive {key} budget in GiB")
+                env[f"ULACACHE_C4_{key}_BYTES"] = str(int(gib * 2**30))
     port = {"prefill": args.p_port, "receiver": args.d_port}.get(role, args.port)
-    context = args.input + args.output + (6 if role == "prefill" else 2)
     cmd += [
         "sglang.srt.ulacache.entry" if paged else "sglang.launch_server",
         "--model-path",
@@ -103,6 +160,10 @@ def launch(args):
         "1",
         "--moe-dense-tp-size",
         "4",
+        "--moe-runner-backend",
+        "marlin",
+        "--mem-fraction-static",
+        str(args.mem_fraction_static),
         "--moe-a2a-backend",
         "none",
         "--kv-cache-dtype",
@@ -116,7 +177,7 @@ def launch(args):
         "--random-seed",
         "0",
         "--context-length",
-        str(context),
+        str(args.context_length),
         "--max-running-requests",
         str(args.requests),
         "--chunked-prefill-size",
@@ -127,11 +188,13 @@ def launch(args):
         "--disable-radix-cache",
         "--disable-overlap-schedule",
         "--cuda-graph-backend-decode",
-        "disabled",
+        "full" if graph else "disabled",
         "--cuda-graph-backend-prefill",
         "disabled",
         "--skip-server-warmup",
     ]
+    if graph:
+        cmd += ["--cuda-graph-max-bs-decode", str(padded)]
     if role in ("prefill", "receiver"):
         env["SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE"] = "1"
         cmd += [
@@ -148,10 +211,10 @@ def launch(args):
             cmd += ["--disaggregation-ib-device", args.ib]
     if role == "receiver":
         # One complete rebootstrap must fit even when the batch is serialized.
-        replay = (args.input + args.output - 1 + 255) // 256 * 256
+        replay = (args.context_length + 255) // 256 * 256
         tokens = args.receive_tokens
         if tokens is None:
-            tokens = max(replay, (args.input + 255) // 256 * 256 * args.requests)
+            tokens = replay
         if tokens % 256 or tokens < replay:
             raise ValueError("C4 receive tokens must fit a full replay in whole pages")
         env["ULACACHE_C4_RECEIVE_TOKENS"] = str(tokens)
@@ -171,8 +234,11 @@ def main():
         print(shlex.join(["env", *[f"{k}={v}" for k, v in env.items()], *cmd]))
         return
     inherited = os.environ.copy()
-    for key in ("ULACACHE_CONFIGURATION", "ULACACHE_C4_RECEIVE_TOKENS"):
-        inherited.pop(key, None)
+    for key in tuple(inherited):
+        if key == "ULACACHE_CONFIGURATION" or (
+            key.startswith("ULACACHE_C4_") and key.endswith(("_BYTES", "_TOKENS"))
+        ):
+            inherited.pop(key)
     os.execvpe(cmd[0], cmd, {**inherited, **env})
 
 
