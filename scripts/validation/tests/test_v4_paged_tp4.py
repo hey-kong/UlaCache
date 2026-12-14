@@ -5,6 +5,7 @@ import logging
 import os
 from pathlib import Path
 import runpy
+import secrets
 import sys
 import time
 from types import ModuleType, SimpleNamespace as NS
@@ -348,6 +349,7 @@ def test_recompute_wire_boundary_and_publication(srt, async_copy, monkeypatch):
             "_required_admission_tokens",
             "_rebootstrap_prefill_len",
             "_submit_prefill_recompute",
+            secrets=secrets,
             _is_fake_transfer=lambda req: False,
             get_disagg=lambda: NS(
                 disaggregation_decode_retraction_backup="recompute",
@@ -415,7 +417,8 @@ def test_recompute_wire_boundary_and_publication(srt, async_copy, monkeypatch):
         decode_prefix_len=0,
     )
     vote.assert_called_once()
-    assert vote.call_args.args[0].item() == 1
+    attempt = vote.call_args.args[0].item()
+    assert attempt > 0 and attempt == receiver.kv_receiver.c4_recompute_attempt
     assert vote.call_args.kwargs == dict(
         op=torch.distributed.ReduceOp.MIN, group=queue.gloo_group
     )
@@ -423,6 +426,7 @@ def test_recompute_wire_boundary_and_publication(srt, async_copy, monkeypatch):
     assert args[0].tolist() == [0, 1] and args[2] is states
     assert kwargs["device_kv_indices"].tolist() == [3, 1]
     payload = queue.kv_manager.submit_prefill_recompute.call_args.args[1]
+    assert payload["rid"] == f"{req.rid}-c4-{attempt:016x}"
     assert payload["input_ids"] == list(range(254)) + [701, 702, 703]
     assert payload["sampling_params"]["max_new_tokens"] == 1
     assert window.available_records == 0

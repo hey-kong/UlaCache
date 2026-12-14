@@ -267,9 +267,22 @@ This is end-to-end throughput. Report standalone and PD separately.
   without receiving a Prefill request. Before acknowledging drain, P removes
   the failed room, prefix length and transfer record only for a matching
   single destination with separate device page IDs and no active sender.
-  A live sender retains responsibility for its own cleanup.
-  A late HTTP error is ignored once KV transfer succeeds or the receiver
-  retires, even if the next attempt uses the same room.
+  When a Prefill cancellation removes the request from the waiting queue or
+  retires its last chunk, P clears the sender and consumes the local abort
+  reason. Bootstrap and in-flight queues still poll to terminal status.
+* The HTTP worker checks receiver ownership and status immediately before
+  sending. The same check discards errors after cancellation or success.
+  A POST already in flight can still arrive after ABORT. To distinguish it
+  from a later retry in the same room, the C4 vote shares a random positive
+  63-bit attempt ID (zero vetoes dispatch). Only the internal recompute RID
+  gets a `-c4-<hex>` suffix. A generation-tagged ABORT for that attempt
+  includes an optional eight-byte final frame. ACK generations, destination
+  metadata and KV data are unchanged. Upgrade both sides together.
+  P remembers cancelled (room, attempt) pairs for the bootstrap timeout,
+  up to the latest 65,536 per rank. These entries hold no KV, sender or
+  transfer records. P rejects a matching late request at the first TP poll
+  without touching the current owner. This protection lasts until expiry,
+  eviction or a process restart.
 * Aborted transfers hold staging, metadata and native pages until all TP ranks
   confirm remote drain and local completion. Each D rank missing a drain ACK
   retries ABORT for that room at most once per second, keeping its generation
@@ -295,8 +308,11 @@ python -m pytest -q
 The four-process Gloo test injects failed sends on the leader and a peer,
 a cancellation before the transfer timer starts, a live HTTP 503 and a
 delayed 503 after room reuse. It runs the P bootstrap thread with simulated
-transport endpoints for eight partial publications and exercises a saturated
-local ZMQ socket on one D rank with four pending releases.
+transport endpoints for eight partial publications and eight waiting-queue
+cancellations, including one outstanding write. A blocked executor tests
+cancellation before POST and after dispatch. The test delivers stale requests
+and duplicate ABORTs after room reuse. It also exercises a saturated local
+ZMQ socket on one D rank with four pending releases.
 For the upstream transport and lifecycle tests, install SGLang's test
 dependencies and run the following from the same checkout.
 
@@ -306,5 +322,7 @@ PYTHONPATH="$SG/python:$SG:$SG/test" python -m pytest -q \
   "$unit/test_mooncake_transfer_batching.py" "$unit/test_prefill_complete_integration.py" \
   "$unit/test_deferred_decode_kv_release.py" "$unit/test_mooncake_deferred_kv_release.py" \
   "$unit/test_decode_queue_cleanup.py" "$unit/test_dsv4_retract_rebootstrap.py" \
-  "$unit/test_deferred_bootstrap.py" "$unit/test_disaggregation_wire.py"
+  "$unit/test_deferred_bootstrap.py" "$unit/test_disaggregation_wire.py" \
+  "$unit/test_nixl_deferred_kv_release.py" "$unit/test_mori_deferred_kv_release.py" \
+  "$unit/../managers/test_priority_scheduling_disaggregation.py"
 ```

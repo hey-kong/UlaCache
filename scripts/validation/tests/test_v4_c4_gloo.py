@@ -581,6 +581,147 @@ def _check_early_rebootstrap(rank, queue, decode):
                 assert queue.pop_transferred() == []
                 queue.resolve_deferred_releases()
                 release.assert_called_once()
+
+        # Only the leader dispatches the asynchronous HTTP call. Exercise both
+        # sides of the dispatch boundary with a real single-worker executor.
+        from concurrent.futures import ThreadPoolExecutor
+        from sglang.srt.disaggregation.prefill import (
+            PrefillBootstrapQueue,
+            SchedulerDisaggregationPrefillMixin,
+            TransferBackend,
+        )
+
+        prefill.failure_lock = Lock()
+        prefill.failure_records = {}
+        prefill.bootstrap_timeout = 21600
+        indices = Mock()
+        indices.alloc.return_value = 3
+        scheduler = NS(
+            req_to_metadata_buffer_idx_allocator=indices,
+            clear_pending_chunk_send=Mock(),
+            token_to_kv_pool_allocator=NS(page_size=256),
+        )
+        bootstrap = PrefillBootstrapQueue.__new__(PrefillBootstrapQueue)
+        bootstrap.scheduler = scheduler
+        bootstrap.req_to_metadata_buffer_idx_allocator = indices
+        bootstrap.max_total_num_tokens = 131072
+        bootstrap.kv_manager = prefill
+        bootstrap.bootstrap_port = 8998
+        bootstrap.transfer_backend = TransferBackend.MOONCAKE
+
+        def create(rid):
+            req = request(room).req
+            req.rid = rid
+            req.origin_input_ids = range(32768)
+            req.bootstrap_host = "127.0.0.1"
+            req.disagg_prefill_dp_rank = 0
+            req.sampling_params = NS()
+            req.metadata_buffer_index = -1
+            req.kv = NS(holds_kv=False, holds_mamba=False)
+            with patch.object(conn, "get_parallel", return_value=NS(num_dp_ranks=1)):
+                assert bootstrap.create_sender(req, 1)
+            return req
+
+        def cancel_waiting(req):
+            SchedulerDisaggregationPrefillMixin.release_aborted_prefill_waiting_req(
+                scheduler, req
+            )
+            assert req.metadata_buffer_index == -1 and not req.pending_bootstrap
+
+        def drain():
+            with patch.object(decode, "release_kv_cache") as release:
+                assert queue.pop_transferred() == []
+                queue.resolve_deferred_releases()
+                release.assert_called_once()
+            assert window.available_records == 131072
+
+        def check_clean():
+            assert not prefill._early_sender_rooms
+            assert not prefill.transfer_infos and not prefill.request_status
+            assert not prefill.req_to_decode_prefix_len and not prefill.failure_records
+            assert not prefill._deferred_ack_targets
+
+        for room in range(81, 89):
+            receiver = start(request(room).req, None, post)
+            req = create(str(room))
+            assert bootstrap.finalize_bootstrap(req)
+            if room == 88:
+                prefill._staging_outstanding[room] = 1
+            if room % 2:
+                receiver.abort()
+            cancel_waiting(req)
+            if not room % 2:
+                receiver.abort()
+            if room == 88:
+                assert not manager.is_abort_release_safe(room, 1)
+                assert room in prefill._deferred_ack_targets
+                prefill._staging_outstanding.pop(room)
+                prefill._maybe_ack_drained_abort(room)
+            drain()
+        assert indices.free.call_count == 8
+        check_clean()
+        reused = create(str(room)).disagg_kv_sender
+        assert reused.poll() == KVPoll.Bootstrapping
+        reused.clear()
+
+        session = manager._get_prefill_recompute_session()
+        for in_flight in (False, True):
+            room += 1
+            sent, unblock = Event(), Event()
+
+            def slow_http(*args, **kwargs):
+                sent.set()
+                assert unblock.wait(20)
+                return NS(status_code=503, text="late")
+
+            session.post.reset_mock()
+            session.post.side_effect = slow_http
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                try:
+                    if not in_flight:
+                        pool.submit(unblock.wait, 20)
+                    receiver = start(request(room).req, None, post)
+                    if rank == 0:
+                        pool.submit(*executor.submit.call_args.args)
+                        if in_flight:
+                            assert sent.wait(5)
+                    dist.barrier()
+                    receiver.abort()
+                    drain()
+                finally:
+                    unblock.set()
+            check_clean()
+            assert session.post.call_count == int(rank == 0 and in_flight)
+
+        # Deliver the already-sent POST to all P ranks after the ABORT/ACK.
+        # It must fail immediately, including when the room has been reused.
+        payload = [session.post.call_args.kwargs["json"] if rank == 0 else None]
+        dist.broadcast_object_list(payload, src=0)
+        old_rid = payload[0]["rid"]
+        old_abort = aborts[-1]
+        late = create(old_rid).disagg_kv_sender
+        assert late.poll() == KVPoll.Failed
+        with pytest.raises(conn.KVTransferError):
+            late.failure_exception()
+        check_clean()
+        receiver = start(request(room).req, None, post)
+        current = [executor.submit.call_args.args[-1]["rid"] if rank == 0 else None]
+        dist.broadcast_object_list(current, src=0)
+        assert current[0] != old_rid
+        req = create(current[0])
+        assert req.disagg_kv_sender.poll() == KVPoll.WaitingForInput
+        post(old_abort)
+        assert req.disagg_kv_sender.poll() == KVPoll.WaitingForInput
+        stale = create(old_rid).disagg_kv_sender
+        assert stale.poll() == KVPoll.Failed
+        with pytest.raises(conn.KVTransferError):
+            stale.failure_exception()
+        assert req.disagg_kv_sender.poll() == KVPoll.WaitingForInput
+        assert bootstrap.finalize_bootstrap(req)
+        cancel_waiting(req)
+        receiver.abort()
+        drain()
+        check_clean()
     finally:
         prefill._stopped = True
         incoming.put(None)
