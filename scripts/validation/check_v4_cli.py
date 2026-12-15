@@ -52,11 +52,41 @@ def main():
             assert (
                 raw.mem_fraction_static == 0.85 and raw.moe_runner_backend == "marlin"
             )
-            assert raw.disable_radix_cache and raw.disable_overlap_schedule
+            assert raw.disable_radix_cache
+            assert raw.disable_overlap_schedule == (role not in ("prefill", "receiver"))
             if role == "receiver":
                 assert raw.disaggregation_decode_retraction_backup == "recompute"
                 assert raw.disaggregation_decode_allocation_policy == "early"
             print(role, raw.cuda_graph_backend_decode, "parsed")
+    for role in ("prefill", "receiver"):
+        for disabled in (False, True):
+            argv = [
+                role,
+                "--input",
+                "32768",
+                "--output",
+                "8192",
+                "--max-running-requests",
+                "256",
+                "--dry-run",
+            ]
+            if disabled:
+                argv.append("--disable-overlap-schedule")
+            cmd, env, *_ = cli["launch"](cli["parse"](argv))
+            raw = parser.parse_args(cmd[3:])
+            assert raw.disable_overlap_schedule is disabled
+            assert env["ULACACHE_PD_OVERLAP"] == str(int(not disabled))
+            assert (
+                not raw.enable_two_batch_overlap and raw.speculative_algorithm is None
+            )
+            assert raw.disable_radix_cache and raw.max_running_requests == 256
+            assert raw.cuda_graph_backend_prefill == "disabled"
+            assert raw.cuda_graph_backend_decode == (
+                "disabled" if role == "prefill" else "full"
+            )
+            if role == "receiver":
+                assert raw.cuda_graph_max_bs_decode == 256
+            print(role, "TP4", "overlap", not disabled, "parsed at 256")
     root = Path(sglang.__file__).resolve().parents[2]
     path = root / "sgl-model-gateway/bindings/python/src/sglang_router/router_args.py"
     router = runpy.run_path(str(path))["RouterArgs"]

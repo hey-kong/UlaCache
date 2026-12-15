@@ -120,7 +120,7 @@ def test_v4_streaming_http_contract(
         and result["output_tokens_per_second"] > 0
     )
     assert "prefix_cache" not in result
-    assert result["ttft_mean_seconds"] >= 0
+    assert result["ttft_mean_seconds"] >= 0 and result["ttft_p90_seconds"] >= 0
     # HTTP writes may be coalesced into fewer client reads.
     observable = sum(row["observed_token_bursts"] > 1 for row in result["results"])
     stats = ("mean", "p50", "p95", "token_weighted")

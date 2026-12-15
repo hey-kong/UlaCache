@@ -40,6 +40,11 @@ def parse(argv=None):
     )
     parser.add_argument("--mem-fraction-static", type=float, default=0.85)
     parser.add_argument("--eager", action="store_true")
+    parser.add_argument(
+        "--disable-overlap-schedule",
+        action="store_true",
+        help="Disable PD scheduler overlap for A/B runs. Standalone modes remain serial.",
+    )
     parser.add_argument("--receive-tokens", type=int)
     parser.add_argument("--device-tokens-per-owner", type=int)
     parser.add_argument("--host-tokens-per-owner", type=int)
@@ -194,16 +199,18 @@ def launch(args):
         "1",
         "--incremental-streaming-output",
         "--disable-radix-cache",
-        "--disable-overlap-schedule",
         "--cuda-graph-backend-decode",
         "full" if graph else "disabled",
         "--cuda-graph-backend-prefill",
         "disabled",
         "--skip-server-warmup",
     ]
+    if role not in ("prefill", "receiver") or args.disable_overlap_schedule:
+        cmd.append("--disable-overlap-schedule")
     if graph:
         cmd += ["--cuda-graph-max-bs-decode", str(padded)]
     if role in ("prefill", "receiver"):
+        env["ULACACHE_PD_OVERLAP"] = "0" if args.disable_overlap_schedule else "1"
         # P starts the bootstrap clock even while waiting for a free D slot.
         for phase, seconds in (("WAITING", 7200), ("BOOTSTRAP", 21600)):
             key = f"SGLANG_DISAGGREGATION_{phase}_TIMEOUT"
@@ -247,7 +254,7 @@ def main():
         return
     inherited = os.environ.copy()
     for key in tuple(inherited):
-        if key == "ULACACHE_CONFIGURATION" or (
+        if key in ("ULACACHE_CONFIGURATION", "ULACACHE_PD_OVERLAP") or (
             key.startswith("ULACACHE_C4_") and key.endswith(("_BYTES", "_TOKENS"))
         ):
             inherited.pop(key)

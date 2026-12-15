@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from functools import cached_property
 
 from ulacache.cache.layers import LayerGroupPlan
@@ -290,8 +290,12 @@ class ResidentQueryLayout(FlowKVLayout):
                 "Resident query capacity must fit the native metadata bound"
             )
         self._validate_geometry(
-            query_limit=2048, resident_queries=self.resident_query_capacity
+            query_limit=2048, resident_queries=self.history_query_capacity
         )
+
+    @property
+    def history_query_capacity(self) -> int:
+        return self.resident_query_capacity
 
     @property
     def resident_query_capacity(self) -> int:
@@ -306,6 +310,36 @@ class ResidentQueryLayout(FlowKVLayout):
 @dataclass(frozen=True)
 class PlainPrefillLayout(ResidentQueryLayout):
     """Charge one fixed KV window, current staging, and bounded union workspace."""
+
+    minimum_prompt_tokens: int = 0
+
+    @property
+    def history_query_capacity(self):
+        if not self.minimum_prompt_tokens:
+            return self.resident_query_capacity
+        # No prefix sharing in target-only PD. Each live request holds at
+        # least this many private rows. Including the sentinel overestimates
+        # the bound safely. Current rows and padded metadata stay full size.
+        return min(self.max_batch, max(1, self.pool_rows // self.minimum_prompt_tokens))
+
+    def with_pd_history(self, pool_rows, minimum_prompt_tokens):
+        """Use the same history ratio for every physically reachable prompt."""
+        if (
+            self.disaggregation_mode != "decode"
+            or minimum_prompt_tokens < 1
+            or self.max_batch != self.resident_query_capacity
+        ):
+            raise ValueError("Bounded history needs non-speculative PD Decode")
+        per_request, remainder = divmod(self.history_slots, self.history_query_capacity)
+        if remainder or per_request % self.page_size:
+            raise ValueError("PD history must contain whole pages per request")
+        queries = min(self.max_batch, max(1, pool_rows // minimum_prompt_tokens))
+        return replace(
+            self,
+            pool_rows=pool_rows,
+            minimum_prompt_tokens=minimum_prompt_tokens,
+            history_slots=queries * per_request,
+        )
 
     def __post_init__(self):
         super().__post_init__()

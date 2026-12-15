@@ -336,7 +336,10 @@ def test_launch(role):
             ("--attn-dp-size", "1"),
             ("--page-size", "64"),
             ("--context-length", "4614" if role == "prefill" else "4610"),
-            ("--cuda-graph-backend-decode", "full"),
+            (
+                "--cuda-graph-backend-decode",
+                "disabled" if role == "prefill" else "full",
+            ),
         ]:
             assert cmd[cmd.index(key) + 1] == expected
         assert ("4,5,6,7" if role == "receiver" else "0,1,2,3") == env[
@@ -422,11 +425,11 @@ def test_context_limit_and_receive_page_geometry():
     cmd, env, _ = LAUNCH["launch"](args, REV, context_limit=4227)
     assert cmd[cmd.index("--context-length") + 1] == "4227"
     assert env["ULACACHE_PD_RECEIVE_RECORDS"] == "4224"
-    args.receive_records = 4160
-    assert LAUNCH["launch"](args, REV)[1]["ULACACHE_PD_RECEIVE_RECORDS"] == "4160"
+    args.receive_records = 4288
+    assert LAUNCH["launch"](args, REV)[1]["ULACACHE_PD_RECEIVE_RECORDS"] == "4288"
     with pytest.raises(ValueError, match="context"):
         LAUNCH["launch"](args, REV, context_limit=4226)
-    for records in (4096, 4161):
+    for records in (4096, 4160, 4225):
         args.receive_records = records
         with pytest.raises(ValueError, match="page64"):
             LAUNCH["launch"](args, REV)
@@ -621,6 +624,8 @@ def test_target_pd_launch_and_capability(srt, monkeypatch):
         resolved_attention_tp_size=4,
     )
     assert supports_owner_tp4_pd(NS(**fields), model, owner=cfg.pool, **checks)
+    fields.update(disable_overlap_schedule=False, max_running_requests=256)
+    assert supports_owner_tp4_pd(NS(**fields), model, owner=cfg.pool, **checks)
     assert not supports_owner_tp_pd_mtp(NS(**fields), model, **checks)
     for change in (
         dict(tp_size=8),
@@ -628,6 +633,8 @@ def test_target_pd_launch_and_capability(srt, monkeypatch):
         dict(ep_size=4),
         dict(attn_dp_size=4),
         dict(disaggregation_mode="prefill"),
+        dict(disable_overlap_schedule=None),
+        dict(enable_two_batch_overlap=True),
         dict(disaggregation_decode_retraction_backup=None),
         dict(disaggregation_decode_retraction_backup="host_pool"),
         dict(disaggregation_decode_retraction_backup="none"),
@@ -761,6 +768,11 @@ def owner_queue(srt, request):
         srt / "disaggregation/decode.py",
         *methods,
         scope="DecodePreallocQueue",
+        secrets=NS(randbits=lambda _: 11),
+        transfer_room=functions(
+            srt / "disaggregation/utils.py", "transfer_room"
+        ).transfer_room,
+        KVPoll=NS(Failed=0),
         _is_fake_transfer=lambda _: False,
         KVTransferDestination=NS(HOST="host"),
         torch=torch,
@@ -961,6 +973,8 @@ def test_pd_decode_budget_independent_of_receive_pages(owner_queue, reserve, req
     queue.token_to_kv_pool_allocator.budget = required
     assert queue.pop_preallocated() == ([prompt], [])
     assert window.available_records == 0
+    window.minimum_prompt_tokens = 4096
+    assert queue._check_if_req_exceed_kv_capacity(pending_prompt(2, 4095).req)
     assert not queue._check_if_req_exceed_kv_capacity(pending_prompt(2).req)
     # Even after all leases drain, a 4097-row transfer cannot fit.
     assert queue._check_if_req_exceed_kv_capacity(pending_prompt(2, 4097).req)
@@ -1118,7 +1132,7 @@ def test_only_tp4_owner_recompute_caps_the_decode_reserve(owner_queue):
     indirect=["owner_queue"],
 )
 def test_tp4_retract_recomputes_prefix_and_replays_boundary(
-    srt, owner_queue, prompt, output, emitted, available, required
+    srt, owner_queue, prompt, output, emitted, available, required, monkeypatch
 ):
     """Execute release, add, admission, send, leader dispatch and commit on CPU."""
     from unittest.mock import Mock
@@ -1183,8 +1197,13 @@ def test_tp4_retract_recomputes_prefix_and_replays_boundary(
     assert events == ["sync", "release"] and req.retraction_count == 1
     receiver = Mock()
 
+    queue.gloo_group = object()
+    monkeypatch.setattr(torch.distributed, "all_reduce", Mock())
+
     def create(req, is_rebootstrap):
         entry = NS(
+            glm_tp4=True,
+            c4_rebootstrap_room=987,
             req=req,
             kv_receiver=receiver,
             is_rebootstrap=is_rebootstrap,
@@ -1239,7 +1258,8 @@ def test_tp4_retract_recomputes_prefix_and_replays_boundary(
     payload = executor.submit.call_args.args[-1]
     assert payload["input_ids"] == list(range(prompt)) + generated[:-1]
     assert payload["sampling_params"]["max_new_tokens"] == 1
-    assert payload["bootstrap_room"] == 1
+    assert payload["bootstrap_room"] == 987 and req.bootstrap_room == 1
+    assert payload["rid"].endswith("-c4-000000000000000b")
     pages, _, states = receiver.send_metadata.call_args.args
     assert len(pages) == (prompt + emitted - 1 + 63) // 64
     assert pages.tolist() == states[0].tolist()
@@ -1256,7 +1276,7 @@ def test_tp4_retract_recomputes_prefix_and_replays_boundary(
         torch.tensor([999]),
         torch.zeros(7, dtype=torch.int64),
         *([None] * 11),
-        torch.tensor([1]),
+        torch.tensor([987]),
     )
     transfer.metadata_buffers = NS(get_buf=lambda _: buf)
     transfer._commit_transfer_to_req(entry)

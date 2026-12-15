@@ -166,14 +166,33 @@ def parse(argv=None):
     parser.add_argument("--bank", type=Path)
     parser.add_argument("--input", type=int, default=4096)
     parser.add_argument("--output", type=int, default=128)
-    parser.add_argument("--requests", type=int, default=4)
+    parser.add_argument(
+        "--max-running-requests", "--requests", dest="requests", type=int, default=4
+    )
+    parser.add_argument("--request-timeout-secs", type=int, default=86400)
     parser.add_argument("--batch", type=int, default=1)
     parser.add_argument("--cpu-slots", type=int)
-    parser.add_argument("--receive-records", type=int)
+    parser.add_argument(
+        "--min-prompt-tokens",
+        type=int,
+        help="Receiver history sizing floor (defaults to --input). Use 1 for arbitrary prompt lengths.",
+    )
+    parser.add_argument(
+        "--receive-records",
+        type=int,
+        help="Pinned rows per D rank, page64 aligned. Defaults to two prompts or one full replay.",
+    )
     parser.add_argument("--cache-bytes", type=int)
-    parser.add_argument("--fraction", type=float, default=0.90)
+    parser.add_argument(
+        "--mem-fraction-static", "--fraction", dest="fraction", type=float, default=0.90
+    )
     parser.add_argument("--chunk", type=int, default=2048)
     parser.add_argument("--eager", action="store_true")
+    parser.add_argument(
+        "--disable-overlap-schedule",
+        action="store_true",
+        help="Disable PD scheduler overlap for A/B runs. Standalone modes remain serial.",
+    )
     parser.add_argument(
         "--trace",
         action="store_true",
@@ -212,11 +231,15 @@ def launch(args, revision, *, context_limit=None):
     env = {}
     cmd = [sys.executable, "-I", "-m"]
     if role == "router":
+        if args.request_timeout_secs < 1:
+            raise ValueError("Router request timeout must be positive")
         return (
             cmd
             + [
                 "sglang_router.launch_router",
                 "--pd-disaggregation",
+                "--request-timeout-secs",
+                str(args.request_timeout_secs),
                 "--prefill",
                 f"http://{args.host}:{args.p_port}",
                 str(args.bootstrap),
@@ -287,6 +310,7 @@ def launch(args, revision, *, context_limit=None):
     port = {"prefill": args.p_port, "receiver": args.d_port}.get(role, args.port)
     model = str(args.model or "<MODEL_PATH>")
     owner = role in ("serve", "decode", "receiver")
+    graph = not args.eager and role != "prefill"
     env.update(
         CUDA_VISIBLE_DEVICES=",".join(gpus),
         SGLANG_DSA_FUSE_TOPK="1",
@@ -365,7 +389,7 @@ def launch(args, revision, *, context_limit=None):
         "--dsa-topk-backend",
         "sgl-kernel",
         "--cuda-graph-backend-decode",
-        "disabled" if args.eager else "full",
+        "full" if graph else "disabled",
         "--cuda-graph-backend-prefill",
         "disabled",
         "--context-length",
@@ -383,7 +407,6 @@ def launch(args, revision, *, context_limit=None):
         "--stream-interval",
         "1",
         "--incremental-streaming-output",
-        "--disable-overlap-schedule",
         "--disable-radix-cache",
         "--disable-shared-experts-fusion",
         "--enable-metrics",
@@ -391,9 +414,15 @@ def launch(args, revision, *, context_limit=None):
         '{"enable_multithread_load":false}',
         "--skip-server-warmup",
     ]
-    if not args.eager:
+    if role not in ("prefill", "receiver") or args.disable_overlap_schedule:
+        cmd.append("--disable-overlap-schedule")
+    if graph:
         cmd += ["--cuda-graph-max-bs-decode", str(args.requests)]
     if role in ("prefill", "receiver"):
+        env["ULACACHE_PD_OVERLAP"] = "0" if args.disable_overlap_schedule else "1"
+        for phase, seconds in (("WAITING", 7200), ("BOOTSTRAP", 21600)):
+            key = f"SGLANG_DISAGGREGATION_{phase}_TIMEOUT"
+            env[key] = os.environ.get(key, str(seconds))
         cmd += [
             "--disaggregation-mode",
             "prefill" if role == "prefill" else "decode",
@@ -405,6 +434,12 @@ def launch(args, revision, *, context_limit=None):
         if args.ib:
             cmd += ["--disaggregation-ib-device", args.ib]
         if role == "receiver":
+            floor = (
+                args.input if args.min_prompt_tokens is None else args.min_prompt_tokens
+            )
+            if not 1 <= floor <= args.input:
+                raise ValueError("Minimum prompt length must be between 1 and --input")
+            env["ULACACHE_PD_MIN_PROMPT"] = str(floor)
             # Staging is addressed in transport pages, independently of the
             # four-owner allocation superpage and the Decode output budget.
             prompt_records = (args.input + 63) // 64 * 64
@@ -412,11 +447,11 @@ def launch(args, revision, *, context_limit=None):
             records = (
                 args.receive_records
                 if args.receive_records is not None
-                else max(prompt_records * args.requests, replay_records)
+                else max(prompt_records * min(args.requests, 2), replay_records)
             )
-            if records % 64 or records < prompt_records:
+            if records % 64 or records < replay_records:
                 raise ValueError(
-                    "Receive window must be page64 aligned and fit one complete prompt"
+                    "Receive window must be page64 aligned and fit one complete replay"
                 )
             cmd += [
                 "--disaggregation-decode-extra-slots",

@@ -134,6 +134,7 @@ def _worker(rank, root, rendezvous):
             assert good.req.output_ids == [42] and writer.call_count == 4
             assert window.available_records == 256 and indices.free.call_count == 2
         _check_drain_retries(rank, queue, decode)
+        _check_glm_replay_drain(rank, queue, decode)
         _check_deferred_flush(rank, queue, decode)
         _check_congested_retries(rank, queue, decode)
         _check_early_rebootstrap(rank, queue, decode)
@@ -266,6 +267,43 @@ def _check_drain_retries(rank, queue, decode):
             indices.free.assert_called_once_with(0)
             receiver.clear.assert_called_once()
             window.require_retired()
+
+
+def _check_glm_replay_drain(rank, queue, decode):
+    """A late page64 writer holds all four ranks, even with empty local queues."""
+    from scripts.validation.tests.test_v4_paged_tp4 import request
+
+    _, manager = _control_peers(rank)
+    manager.request_status = {}
+    pre = decode.DecodePreallocQueue.__new__(decode.DecodePreallocQueue)
+    pre.kv_manager = manager
+    pre.gloo_group = queue.gloo_group
+    pre._c4_room_counter = 50 + rank
+    old = pre._new_c4_rebootstrap_room(19)
+    room = pre._new_c4_rebootstrap_room(19)
+    assert room > old > 19
+    generation = manager.register_deferred_abort_room(room)
+    entry = request(19)
+    entry.glm_tp4 = True
+    entry.c4_rebootstrap_room = room
+    entry.metadata_buffer_index = 0
+    entry.kv_receiver.kv_mgr = manager
+    entry.kv_receiver.bootstrap_infos = [object()]
+    queue.metadata_buffers.bootstrap_room[0, 0] = room
+    queue._defer_release(entry)
+    if rank != 3:
+        manager.note_abort_ack(room, rank, generation)
+    with patch.object(decode, "release_kv_cache") as release:
+        queue.resolve_deferred_releases()
+        release.assert_not_called()
+        assert queue.has_pending_deferred_releases()
+        if rank == 3:
+            entry.kv_receiver.retry_deferred_abort.assert_called_once()
+            manager.note_abort_ack(room, rank, generation)
+        queue.resolve_deferred_releases()
+        release.assert_called_once()
+        assert not queue.has_pending_deferred_releases()
+        assert not manager._deferred_abort_ack_tracker
 
 
 def _check_deferred_flush(rank, queue, decode):

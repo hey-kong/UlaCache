@@ -26,6 +26,35 @@ def main():
         ("http://127.0.0.1:31000", 9099)
     ]
     print("PD router parsed")
+    for role in ("prefill", "receiver"):
+        for disabled in (False, True):
+            argv = [
+                role,
+                "--input",
+                "32768",
+                "--output",
+                "8192",
+                "--max-running-requests",
+                "256",
+                "--dry-run",
+            ]
+            if disabled:
+                argv.append("--disable-overlap-schedule")
+            cmd, env, *_ = launcher["launch"](launcher["parse"](argv), "0" * 40)
+            raw = parser.parse_args(cmd[4:])
+            assert raw.disable_overlap_schedule is disabled
+            assert env["ULACACHE_PD_OVERLAP"] == str(int(not disabled))
+            assert (
+                not raw.enable_two_batch_overlap and raw.speculative_algorithm is None
+            )
+            assert raw.disable_radix_cache and raw.max_running_requests == 256
+            assert raw.cuda_graph_backend_prefill == "disabled"
+            assert raw.cuda_graph_backend_decode == (
+                "disabled" if role == "prefill" else "full"
+            )
+            if role == "receiver":
+                assert raw.cuda_graph_max_bs_decode == 256
+            print(role, "TP4", "overlap", not disabled, "parsed at 256")
     for role in ("plain", "serve", "fill", "decode", "prefill", "receiver"):
         for eager in (True, False):
             args = launcher["parse"](
@@ -56,7 +85,7 @@ def main():
                 and raw.speculative_draft_model_path is None
             )
             assert raw.kv_cache_dtype == "fp8_e4m3" and raw.page_size == 64
-            print(role, "eager" if eager else "graph", "parsed")
+            print(role, "eager" if eager or role == "prefill" else "graph", "parsed")
 
 
 if __name__ == "__main__":
