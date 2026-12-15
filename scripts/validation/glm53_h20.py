@@ -45,7 +45,9 @@ def generate(url, row, count):
         raise RuntimeError(
             f"Unexpected output or speculative decoding for {row['key']}"
         )
-    return dict(key=row["key"], ids=tokens, retracts=meta.get("num_retractions", 0))
+    return dict(
+        key=row["key"], rid=meta["id"], ids=tokens, retracts=meta["num_retractions"]
+    )
 
 
 def benchmark(args):
@@ -56,8 +58,7 @@ def benchmark(args):
     ]
     if len(rows) < args.batch:
         raise ValueError("Dataset smaller than batch")
-    if args.warmup:
-        generate(args.url, rows[0], args.warmup)
+    warmup = generate(args.url, rows[0], args.warmup) if args.warmup else None
     results = []
     with ThreadPoolExecutor(max_workers=args.batch) as pool:
         start = time.monotonic()
@@ -71,6 +72,7 @@ def benchmark(args):
     total = sum(len(r["ids"]) for r in results)
     return dict(
         warmup_tokens=args.warmup,
+        warmup_result=warmup,
         elapsed_seconds=elapsed,
         output_tokens=total,
         output_tokens_per_second=total / elapsed,

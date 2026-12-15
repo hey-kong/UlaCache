@@ -317,11 +317,301 @@ index d31682c77366948f44168b57934c8414273f7f47..240bd62c695cd561912fd21c3282c6ef
      engine_rank: int
      kv_data_ptrs: List[int]
      kv_data_lens: List[int]
+diff --git a/python/sglang/srt/disaggregation/common/conn.py b/python/sglang/srt/disaggregation/common/conn.py
+index a6834df2c5fc4f0cb9e9bc7fc9d1bafb1c1dee69..66abc79d29c28181bab5c1c957ffef42d37013d6 100644
+--- a/python/sglang/srt/disaggregation/common/conn.py
++++ b/python/sglang/srt/disaggregation/common/conn.py
+@@ -166,6 +166,7 @@ class AbortNotification(msgspec.Struct, frozen=True):
+     decode_ip: Optional[str] = None
+     decode_port: Optional[int] = None
+     generation: Optional[int] = None
++    c4_attempt: Optional[int] = None
+ 
+     @classmethod
+     def from_zmq(cls, msg: List[bytes]) -> Optional[AbortNotification]:
+@@ -200,6 +201,11 @@ class AbortNotification(msgspec.Struct, frozen=True):
+             decode_ip=decode_ip,
+             decode_port=decode_port,
+             generation=generation,
++            c4_attempt=(
++                int.from_bytes(msg[5], "big")
++                if generation is not None and len(msg) == 6 and len(msg[5]) == 8
++                else None
++            ),
+         )
+ 
+     def to_zmq(self) -> List[bytes]:
+@@ -213,6 +219,8 @@ class AbortNotification(msgspec.Struct, frozen=True):
+             )
+             if self.generation is not None:
+                 frames.append(str(self.generation).encode("ascii"))
++                if self.c4_attempt is not None:
++                    frames.append(self.c4_attempt.to_bytes(8, "big"))
+         return frames
+ 
+     def deferred_ack_target(self) -> Optional[AckTarget]:
+@@ -746,6 +754,10 @@ class CommonKVManager(BaseKVManager):
+                 )
+         if status == KVPoll.Failed:
+             with self.failure_lock:
++                # A terminal cancellation can clear the sender between the
++                # initial status check and this worker reporting a failure.
++                if bootstrap_room not in self.request_status:
++                    return None
+                 # Keep the first root cause; later callers see the symptom.
+                 failure_reason = self.failure_records.setdefault(
+                     bootstrap_room, failure_reason or "KV transfer failed"
+@@ -1100,6 +1112,15 @@ class CommonKVManager(BaseKVManager):
+             self._run_prefill_recompute, kv_receiver, prefill_url, payload
+         )
+ 
++    def _recompute_is_live(self, receiver: CommonKVReceiver) -> bool:
++        # Called under the receiver lock. A room can already have a new owner.
++        return (
++            receiver._owns_bootstrap_room
++            and receiver.conclude_state not in (KVPoll.Failed, KVPoll.Success)
++            and self.request_status.get(receiver.bootstrap_room)
++            not in (None, KVPoll.Failed, KVPoll.Success)
++        )
++
+     def _fail_prefill_recompute(
+         self, kv_receiver: CommonKVReceiver, reason: str
+     ) -> None:
+@@ -1113,11 +1134,7 @@ class CommonKVManager(BaseKVManager):
+         ``AbortReq``.
+         """
+         with kv_receiver._lifecycle_lock:
+-            if self.defer_decode_allocation and (
+-                not kv_receiver._owns_bootstrap_room
+-                or kv_receiver.conclude_state == KVPoll.Success
+-                or self.request_status.get(kv_receiver.bootstrap_room) == KVPoll.Success
+-            ):
++            if not self._recompute_is_live(kv_receiver):
+                 # The HTTP response can arrive after KV transfer has succeeded.
+                 # Serialize errors with polling/retirement so an old callback
+                 # cannot leave a failure record for a reused room.
+@@ -1130,7 +1147,13 @@ class CommonKVManager(BaseKVManager):
+     ) -> None:
+         rid = payload.get("rid")
+         try:
+-            response = self._get_prefill_recompute_session().post(
++            session = self._get_prefill_recompute_session()
++            with kv_receiver._lifecycle_lock:
++                if not self._recompute_is_live(kv_receiver):
++                    return
++            # Never hold the lifecycle lock through network I/O. An ABORT
++            # racing the POST identifies this C4 attempt on Prefill.
++            response = session.post(
+                 prefill_url.rstrip("/") + "/generate",
+                 json=payload,
+                 timeout=self.waiting_timeout,
+@@ -2156,6 +2179,9 @@ class CommonKVSender(BaseKVSender):
+ 
+ 
+ class CommonKVReceiver(BaseKVReceiver):
++    _ABORT_RETRY_INTERVAL = 1.0
++    c4_recompute_attempt: Optional[int] = None
++    c4_deferred_release = False
+     _prefill_wait_start: Optional[float] = None
+     _owns_bootstrap_room: bool = True
+     _lifecycle_lock = nullcontext()
+@@ -2175,12 +2201,14 @@ class CommonKVReceiver(BaseKVReceiver):
+         self.bootstrap_room = bootstrap_room
+         self.bootstrap_addr = bootstrap_addr
+         self.kv_mgr = mgr
+-        if mgr.defer_decode_allocation:
+-            self._lifecycle_lock = threading.RLock()
++        # Both allocation policies can receive a late HTTP recompute error.
++        self._lifecycle_lock = threading.RLock()
+         self.conclude_state: Optional[KVPoll] = None
+         self.require_staging: bool = False
+         self.init_time: Optional[float] = None
+         self._prefill_wait_start: Optional[float] = None
++        # Tracks initiation, even if the best-effort send fails. Only ACKs
++        # prove remote drain for a deferred C4 lease.
+         self.abort_notified: bool = False
+         self._abort_generation: Optional[int] = None
+         self._connection_pool_entries: Dict[str, List[Dict]] = {}
+@@ -2218,6 +2246,13 @@ class CommonKVReceiver(BaseKVReceiver):
+                 f"prefill={info.decode_allocation_policy}, decode={policy}. "
+                 "Set --disaggregation-decode-allocation-policy identically on both roles."
+             )
++        elif getattr(self.kv_mgr, "paged_c4_rank", None) is not None and (
++            info.attn_tp_size != 4 or info.attn_cp_size != 1 or info.dp_size != 1
++            or info.pp_size != 1 or info.page_size != 256
++            or info.target_tp_ranks != [self.kv_mgr.paged_c4_rank]
++            or info.enable_dsa_cache_layer_split or info.dsv41_spec_layout is not None
++        ):
++            reason = "Paged C4 requires a matching target-only TP4 V4 prefill peer"
+         elif policy == "prefill_complete" and (
+             info.attn_tp_size != 1 or info.attn_cp_size != 1 or info.pp_size != 1
+         ):
+@@ -2546,8 +2581,7 @@ class CommonKVReceiver(BaseKVReceiver):
+         self.kv_mgr.addr_to_rooms_tracker[self.bootstrap_addr].discard(
+             self.bootstrap_room
+         )
+-        if self.kv_mgr.defer_decode_allocation:
+-            self._owns_bootstrap_room = False
++        self._owns_bootstrap_room = False
+ 
+     def abort(self):
+         if not self._owns_bootstrap_room:
+@@ -2562,16 +2596,20 @@ class CommonKVReceiver(BaseKVReceiver):
+         self.ensure_abort_notified()
+ 
+     def ensure_abort_notified(self, *, force_arm: bool = False) -> None:
+-        """Notify the prefill ranks (and arm drain-ack accounting) exactly once.
++        """Initiate the abort and arm drain-ack accounting exactly once.
+         Unlike abort(), does not overwrite the recorded root cause -- callable
+         for an already-Failed room whose failure decode did not initiate."""
+-        if (
+-            not self.abort_notified
+-            and hasattr(self, "bootstrap_infos")
+-            and self.bootstrap_infos is not None
+-        ):
+-            self._send_abort_notification(force_arm=force_arm)
+-            self.abort_notified = True
++        # A cancellation before send_metadata finished may already have sent
++        # an untagged ABORT. Upgrade it once when a leased destination must
++        # drain, without replacing a generation that has received ACKs.
++        with self._lifecycle_lock:
++            needs_generation = force_arm and self._abort_generation is None
++            if (
++                (not self.abort_notified or needs_generation)
++                and getattr(self, "bootstrap_infos", None) is not None
++            ):
++                self._send_abort_notification(force_arm=force_arm)
++                self.abort_notified = True
+ 
+     def _send_abort_notification(self, *, force_arm: bool = False):
+         # Both abort() and the waiting timeout reach here. Once metadata is
+@@ -2588,19 +2626,44 @@ class CommonKVReceiver(BaseKVReceiver):
+             self._abort_generation = self.kv_mgr.register_deferred_abort_room(
+                 self.bootstrap_room
+             )
++        # A leased C4 window always goes through deferred release. Even a
++        # partial metadata send will be armed and retried by the transfer queue.
++        self._send_abort_frames(nonblocking=self.c4_deferred_release)
++
++    def retry_deferred_abort(self, now: float) -> None:
++        """Replay a held C4 room's ABORT without resetting its partial ACKs."""
++        if self._abort_generation is None or now < self._next_abort_retry_at:
++            return
++        state = self.kv_mgr._deferred_abort_ack_tracker.get(self.bootstrap_room)
++        if state is None or state.generation != self._abort_generation:
++            return
++        # A duplicate ABORT also recovers a lost ACK. Prefill checks outstanding
++        # writes and poisoned rooms again before acknowledging this generation.
++        self._send_abort_frames(nonblocking=True)
++
++    def _send_abort_frames(self, *, nonblocking: bool) -> None:
++        frames = AbortNotification(
++            room=self.bootstrap_room,
++            decode_ip=self.kv_mgr.local_ip,
++            decode_port=self.kv_mgr.rank_port,
++            generation=self._abort_generation,
++            c4_attempt=self.c4_recompute_attempt,
++        ).to_zmq()
+         for bootstrap_info in self.bootstrap_infos:
+-            # Best-effort notification to prefill side that this request was aborted.
+             try:
+                 sock, lock = self._connect_to_bootstrap_server(bootstrap_info)
+-                with lock:
+-                    sock.send_multipart(
+-                        AbortNotification(
+-                            room=self.bootstrap_room,
+-                            decode_ip=self.kv_mgr.local_ip,
+-                            decode_port=self.kv_mgr.rank_port,
+-                            generation=self._abort_generation,
+-                        ).to_zmq()
+-                    )
++                # The scheduler must reach the TP vote even if another thread
++                # owns the socket or the peer's PUSH queue has filled.
++                if nonblocking:
++                    if not lock.acquire(blocking=False):
++                        continue
++                    try:
++                        sock.send_multipart(frames, flags=zmq.DONTWAIT)
++                    finally:
++                        lock.release()
++                else:
++                    with lock:
++                        sock.send_multipart(frames)
+                 logger.debug(
+                     f"Sent abort notification for room {self.bootstrap_room} "
+                     f"to {bootstrap_info.get('rank_ip', 'unknown')}:{bootstrap_info.get('rank_port', 'unknown')}"
+@@ -2609,6 +2672,8 @@ class CommonKVReceiver(BaseKVReceiver):
+                 logger.debug(
+                     f"Failed to send abort notification for room {self.bootstrap_room}: {e}"
+                 )
++        if self._abort_generation is not None:
++            self._next_abort_retry_at = time.monotonic() + self._ABORT_RETRY_INTERVAL
+ 
+ 
+ class CommonKVBootstrapServer(BaseKVBootstrapServer):
 diff --git a/python/sglang/srt/disaggregation/decode.py b/python/sglang/srt/disaggregation/decode.py
-index d6621f79959f6fdf10d0f122633ce0284001fc06..63683d9154c7c7f815db6bbf4e55721d75c4855a 100644
+index d6621f79959f6fdf10d0f122633ce0284001fc06..56ff6b7992374a38d926dfb8a2f3f5357b3fc4f6 100644
 --- a/python/sglang/srt/disaggregation/decode.py
 +++ b/python/sglang/srt/disaggregation/decode.py
-@@ -482,14 +482,36 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+@@ -22,6 +22,7 @@ from __future__ import annotations
+ 
+ import hashlib
+ import logging
++import secrets
+ import time
+ from collections import deque
+ from concurrent.futures import Future
+@@ -70,6 +71,7 @@ from sglang.srt.disaggregation.utils import (
+     poll_and_all_reduce_with_staging,
+     prepare_abort,
+     setup_state_kv_args,
++    transfer_room,
+ )
+ from sglang.srt.environ import envs
+ from sglang.srt.managers.schedule_batch import (
+@@ -363,6 +365,8 @@ class DecodeRequest:
+     hicache_load_consumer_index: int = -1
+     hicache_restore_status: HiCacheRestoreResult = HiCacheRestoreResult.PENDING
+ 
++    c4_rebootstrap_room: Optional[int] = None
++
+     @property
+     def seqlen(self) -> int:
+         return self.req.seqlen
+@@ -443,6 +447,32 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+                 "(e.g. GQA, MHA). MLA models should not set this flag."
+             )
+         self.kv_manager = self._init_kv_manager()
++        c4 = getattr(self.token_to_kv_pool, "pd_c4_window", None)
++        if c4 is not None:
++            if (
++                self.transfer_backend != TransferBackend.MOONCAKE
++                or self.draft_token_to_kv_pool is not None
++                or not self.is_mla_backend
++                or not self.transfer_queue.enable_deferred_kv_release
++                or not self.kv_manager.enable_deferred_decode_kv_release
++                or self.kv_manager.attn_tp_size != c4.degree
++                or self.kv_manager.attn_tp_rank != c4.rank
++                or self.kv_manager.kv_args.mla_compression_ratios is None
++                or self.scheduler.enable_decode_hicache
++            ):
++                raise ValueError("C4 PD requires deferred Mooncake release on the owner TP group")
++            from sglang.srt.model_executor.pool_configurator import compute_swa_request_cap
++
++            if not self._uses_swa_tail_prealloc() or not self.scheduler.sliding_window_size:
++                raise ValueError("Paged C4 requires native SWA tail allocation")
++            self._owner_receive_window = c4
++            self.kv_manager.paged_c4_rank = c4.rank
++            # Mirror the V4 allocator's worst-case live window, including
++            # page padding, eviction lag and space for the next decode step.
++            self._c4_swa_cap = compute_swa_request_cap(
++                page_size=c4.page_size, window=self.scheduler.sliding_window_size,
++                attn_dp_size=1, max_running_requests=1,
++            )
+         if self.enable_staging:
+             self.transfer_queue._init_staging_handler(self.kv_manager)
+ 
+@@ -482,14 +512,36 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
              or self.token_to_kv_pool_allocator.prealloc_fits_assumes_reclaim()
          )
  
@@ -360,7 +650,27 @@ index d6621f79959f6fdf10d0f122633ce0284001fc06..63683d9154c7c7f815db6bbf4e55721d
              - retractable_tokens,
          )
  
-@@ -574,11 +596,12 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+@@ -557,10 +609,19 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+         return seq_len - window_start
+ 
+     def _swa_retractable_len(self, req: Req) -> int:
++        if getattr(self, "_c4_swa_cap", None) is not None:
++            return self._swa_tail_len(len(req.origin_input_ids) + max(0, len(req.output_ids) - 1))
+         if not self._uses_swa_tail_prealloc():
+             return len(req.origin_input_ids) + len(req.output_ids)
+         return self._swa_tail_len(len(req.origin_input_ids)) + len(req.output_ids)
+ 
++    def _c4_swa_demand(self, req: Req, tail_len: int, *, replay: bool) -> int:
++        remaining = req.sampling_params.max_new_tokens
++        if replay:
++            # The popped boundary is still due on D.
++            remaining = max(0, remaining - len(req.output_ids))
++        return min(self._c4_swa_cap, tail_len + min(remaining, CLIP_MAX_NEW_TOKEN))
++
+     def _prealloc_kv_lens(self, req: Req) -> Tuple[int, int]:
+         allocated_kv_len = self._pre_alloc_fill_len(req)
+         if self._uses_swa_tail_prealloc():
+@@ -574,11 +635,12 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
              # Match the allocator, which charges whole pages for both pools.
              full_len = ceil_align(full_len, page_size)
              swa_len = ceil_align(swa_len, page_size)
@@ -375,10 +685,12 @@ index d6621f79959f6fdf10d0f122633ce0284001fc06..63683d9154c7c7f815db6bbf4e55721d
              swa_len + swa_reserved,
          )
  
-@@ -738,6 +761,11 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+@@ -738,6 +800,13 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
  
          kv_args.ib_device = get_disagg().disaggregation_ib_device
          kv_args.gpu_id = get_device().gpu_id
++        if getattr(self.token_to_kv_pool, "pd_c4_window", None) is not None:
++            kv_args.require_c4_registration = True
 +        direct_receiver = getattr(self.token_to_kv_pool, "pd_direct_receiver", None)
 +        if direct_receiver is not None:
 +            kv_args.additional_kv_regions = direct_receiver.additional_registration_regions()
@@ -387,7 +699,7 @@ index d6621f79959f6fdf10d0f122633ce0284001fc06..63683d9154c7c7f815db6bbf4e55721d
          kv_manager_class = get_kv_class(self.transfer_backend, KVClassType.MANAGER)
          kv_manager = kv_manager_class(
              kv_args,
-@@ -800,7 +828,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+@@ -800,7 +869,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
          if not is_retracted and not is_rebootstrap and is_unadmitted_reject(req):
              self.scheduler.retire_unadmitted_request(req)
              return
@@ -399,7 +711,73 @@ index d6621f79959f6fdf10d0f122633ce0284001fc06..63683d9154c7c7f815db6bbf4e55721d
              if req.output_ids:
                  req.pd_rebootstrap_forced_output_id = req.output_ids.pop()
              req.pd_rebootstrap_in_progress = True
-@@ -965,6 +996,19 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+@@ -872,6 +944,36 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+ 
+         return None
+ 
++    def _new_c4_rebootstrap_room(self, client_room: int) -> int:
++        # Early Success can precede both the P worker's and the scheduler's
++        # cleanup. Never reuse a previous destination on a subsequent retract.
++        # Seed one monotonic sequence per attention TP group. Both metadata
++        # and the model's room tensor must accept the ID (positive int64).
++        if not hasattr(self, "_c4_room_counter"):
++            self._c4_room_counter = secrets.randbits(62)
++        while True:
++            room = self._c4_room_counter + 1
++            # A rank may still be draining an older client transfer. All ranks
++            # must skip the same occupied keys before opening any receiver.
++            busy = (
++                room == client_room
++                or room in self.kv_manager.request_status
++                or room in self.kv_manager._deferred_abort_ack_tracker
++            )
++            # Agree on both extrema and the busy bit in one CPU collective.
++            # Different seeds converge above the largest proposal on the
++            # first retry. Subsequent retracts normally take one vote.
++            vote = torch.tensor([room, -room, busy], dtype=torch.int64, device="cpu")
++            torch.distributed.all_reduce(
++                vote, op=torch.distributed.ReduceOp.MAX, group=self.gloo_group
++            )
++            high, neg_low, any_busy = vote.tolist()
++            if high == (1 << 63) - 1:
++                raise OverflowError("C4 rebootstrap room space exhausted")
++            self._c4_room_counter = high
++            if high == -neg_low and not any_busy:
++                return high
++
+     def _create_receiver_and_enqueue(
+         self, req: Req, is_rebootstrap: bool = False
+     ) -> DecodeRequest:
+@@ -879,15 +981,26 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+             TransferBackend.FAKE if _is_fake_transfer(req) else self.transfer_backend
+         )
+         kv_receiver_class = get_kv_class(backend, KVClassType.RECEIVER)
++        c4_room = None
++        if (
++            is_rebootstrap
++            and backend == TransferBackend.MOONCAKE
++            and getattr(self.token_to_kv_pool, "pd_c4_window", None) is not None
++            and not self.kv_manager.defer_decode_allocation
++        ):
++            c4_room = self._new_c4_rebootstrap_room(req.bootstrap_room)
+ 
+         kv_receiver = kv_receiver_class(
+             mgr=self.kv_manager,
+             bootstrap_addr=_bootstrap_addr(req),
+-            bootstrap_room=req.bootstrap_room,
++            bootstrap_room=c4_room or req.bootstrap_room,
+         )
+ 
+         decode_req = DecodeRequest(
+-            req=req, kv_receiver=kv_receiver, is_rebootstrap=is_rebootstrap
++            req=req,
++            kv_receiver=kv_receiver,
++            is_rebootstrap=is_rebootstrap,
++            c4_rebootstrap_room=c4_room,
+         )
+         self.queue.append(decode_req)
+         return decode_req
+@@ -965,6 +1078,19 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                          f"Request {req.rid} requires too many SWA KV tokens for "
                          f"decode preallocation: {swa_required} > {swa_capacity}"
                      )
@@ -419,7 +797,52 @@ index d6621f79959f6fdf10d0f122633ce0284001fc06..63683d9154c7c7f815db6bbf4e55721d
          if message is not None:
              logger.error(message)
              prepare_abort(req, message, status_code=HTTPStatus.BAD_REQUEST)
-@@ -1538,12 +1582,41 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+@@ -978,6 +1104,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+             self.add(req, is_retracted=is_retracted)
+ 
+     def release_memory_occupation(self):
++        c4 = getattr(self.token_to_kv_pool, "pd_c4_window", None)
++        if c4 is not None:
++            c4.require_retired()
+         self._cancel_prefill_dp_rank_queries()
+         self.queue.clear()
+         for req in self.retracted_queue:
+@@ -1087,9 +1216,13 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+         # A fake transfer has no prefill; its receiver completes once metadata is sent.
+         if _is_fake_transfer(decode_req.req):
+             return
+-        self.kv_manager.submit_prefill_recompute(
+-            decode_req.kv_receiver, decode_req.req.build_rebootstrap_payload()
+-        )
++        receiver = decode_req.kv_receiver
++        payload = decode_req.req.build_rebootstrap_payload()
++        if getattr(decode_req, "c4_window", None) is not None:
++            payload["bootstrap_room"] = transfer_room(decode_req)
++            # Only the internal HTTP request gets a per-attempt suffix.
++            payload["rid"] += f"-c4-{receiver.c4_recompute_attempt:016x}"
++        self.kv_manager.submit_prefill_recompute(receiver, payload)
+ 
+     def _update_handshake_waiters(
+         self,
+@@ -1527,23 +1660,54 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+             if uses_swa_tail_prealloc:
+                 _, swa_required = self._prealloc_required_tokens(decode_req.req)
+                 _, swa_len = self._prealloc_kv_lens(decode_req.req)
+-                max_new_tokens = min(
+-                    decode_req.req.sampling_params.max_new_tokens,
+-                    CLIP_MAX_NEW_TOKEN,
++                demand = swa_len + min(
++                    decode_req.req.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKEN
+                 )
++                if getattr(self, "_c4_swa_cap", None) is not None:
++                    demand = self._c4_swa_demand(
++                        decode_req.req, swa_len, replay=decode_req.is_rebootstrap
++                    )
+                 swa_required_for_admission = max(
+-                    swa_required,
+-                    swa_len + max_new_tokens - retractable_swa_tokens,
++                    swa_required, demand - retractable_swa_tokens
+                 )
              elif swa_allocatable_tokens is not None:
                  swa_required_for_admission = full_required_for_admission
  
@@ -462,7 +885,7 @@ index d6621f79959f6fdf10d0f122633ce0284001fc06..63683d9154c7c7f815db6bbf4e55721d
                  if prefix_match is not None and prefix_match.l1_prefix_len > 0:
                      self.tree_cache.unlock(decode_req.req.lock)
                      decode_req.req.lock = None
-@@ -1573,6 +1646,18 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+@@ -1573,6 +1737,18 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                      failed_reqs.append(decode_req)
                      indices_to_remove.add(i)
                      continue
@@ -481,11 +904,264 @@ index d6621f79959f6fdf10d0f122633ce0284001fc06..63683d9154c7c7f815db6bbf4e55721d
              dst_kv_indices = self._pre_alloc(
                  decode_req.req,
                  prefix_indices,
+@@ -1791,6 +1967,24 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+         )
+         assert decode_req.metadata_buffer_index is not None
+         page_indices = self._transfer_page_indices(decode_req, kv_indices, page_size)
++        c4 = getattr(self.token_to_kv_pool, "pd_c4_window", None)
++        if c4 is not None:
++            if (
++                page_size != c4.page_size
++                or metadata_kwargs.get("decode_prefix_len", 0)
++                or "device_kv_indices" in metadata_kwargs
++                or _is_fake_transfer(decode_req.req)
++            ):
++                raise ValueError("Expected complete native V4 Mooncake destinations")
++            # P slices both vectors by the same chunk. Index and C128 stay
++            # on logical device pages, SWA and compressor state keep their
++            # independent native state_indices. Only C4 uses the leased pages.
++            metadata_kwargs["device_kv_indices"] = page_indices
++            page_indices = c4.reserve(
++                decode_req, page_indices, self._rebootstrap_prefill_len(decode_req.req)
++            )
++            decode_req.c4_window = c4
++            decode_req.kv_receiver.c4_deferred_release = True
+         if (
+             metadata_kwargs.get("destination") != KVTransferDestination.HOST
+             and self.transfer_queue.enable_staging
+@@ -1800,7 +1994,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+             # Register before send_metadata, which triggers the STAGING_REQ
+             # prefetch (dropped for an unregistered room); tiny race, correct order.
+             self.transfer_queue.staging_handler.register_decode_req(
+-                decode_req.req.bootstrap_room, decode_req
++                transfer_room(decode_req), decode_req
+             )
+         decode_req.kv_receiver.send_metadata(
+             page_indices,
+@@ -1812,7 +2006,30 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+             decode_req.is_rebootstrap
+             and get_disagg().disaggregation_decode_allocation_policy == "early"
+         ):
+-            self._submit_prefill_recompute(decode_req)
++            published = True
++            if c4 is not None:
++                # Only the leader posts /generate. A failed Mooncake send on
++                # any owner leaves init_time unset. Keep the whole TP group
++                # on the usual failed-transfer path, including partial sends.
++                receiver = decode_req.kv_receiver
++                sent = (
++                    receiver.init_time is not None
++                    and receiver.conclude_state != KVPoll.Failed
++                )
++                # Reuse the publication vote to share a fresh attempt ID.
++                # Zero vetoes dispatch. Do not advance the model's RNG.
++                ready = torch.tensor(
++                    [(secrets.randbits(63) or 1) if sent else 0],
++                    dtype=torch.int64,
++                    device="cpu",
++                )
++                torch.distributed.all_reduce(
++                    ready, op=torch.distributed.ReduceOp.MIN, group=self.gloo_group
++                )
++                receiver.c4_recompute_attempt = ready.item() or None
++                published = receiver.c4_recompute_attempt is not None
++            if published:
++                self._submit_prefill_recompute(decode_req)
+         self._num_published_destinations += 1
+         decode_req.req.time_stats.set_decode_transfer_queue_entry_time()
+ 
+@@ -2082,9 +2299,12 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+             and len(self.scheduler.running_batch.reqs) > 0
+         ):
+             need_swa_space_for_single_req = max(
+-                self._swa_tail_len(len(x.origin_input_ids))
+-                + min(x.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKEN)
+-                - retractable_swa_tokens
++                (
++                    self._c4_swa_demand(x, self._swa_retractable_len(x), replay=True)
++                    if getattr(self, "_c4_swa_cap", None) is not None
++                    else self._swa_tail_len(len(x.origin_input_ids))
++                    + min(x.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKEN)
++                ) - retractable_swa_tokens
+                 for x in self.scheduler.running_batch.reqs
+             )
+ 
+@@ -2531,11 +2751,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
+ 
+         # Validate bootstrap_room to detect context corruption
+         actual_room = output_bootstrap_room[0].item()
+-        expected_room = (
+-            decode_req.req.bootstrap_room
+-            if decode_req.req.bootstrap_room is not None
+-            else 0
+-        )
++        expected_room = transfer_room(decode_req) or 0
+ 
+         if _is_fake_transfer(decode_req.req):
+             pass
+@@ -2577,6 +2793,20 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
+             decode_req.kv_receiver = None
+             return
+ 
++        c4 = getattr(decode_req, "c4_window", None)
++        if c4 is not None:
++            if isinstance(decode_req.req.finished_reason, FINISH_ABORT):
++                decode_req.kv_receiver.clear()
++                decode_req.kv_receiver = None
++                return
++            if not c4.publish(decode_req):
++                if c4.publication_failed(decode_req):
++                    decode_req.kv_receiver.kv_mgr.record_failure(
++                        expected_room, f"C4 owner write failed on TP rank {c4.rank}"
++                    )
++                # Keep metadata, logical pages and room until the next TP poll.
++                return False
++            decode_req.c4_window = None
+         self._commit_hicache_local_restore_to_req(decode_req)
+ 
+         # Case 3: Success - commit the transfer
+@@ -2711,6 +2941,11 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
+         kv_manager._staging_handler = self.staging_handler
+ 
+     def _release_request(self, decode_req: DecodeRequest) -> None:
++        c4 = getattr(decode_req, "c4_window", None)
++        if c4 is not None:
++            # A failed transfer reaches here only after all writers drained.
++            c4.retire(decode_req, transport_quiesced=True)
++            decode_req.c4_window = None
+         if self.enable_host_receive:
+             discard_kv_cache_backup(decode_req.req, self.tree_cache, "host_pool")
+             if decode_req.host_staged:
+@@ -2756,7 +2991,8 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
+                 self._abort_failed_transfer(decode_req)
+                 error_message = (
+                     f"Decode transfer failed for request rank={self.tp_rank} "
+-                    f"{decode_req.req.rid=} {decode_req.req.bootstrap_room=}"
++                    f"{decode_req.req.rid=} {decode_req.req.bootstrap_room=} "
++                    f"transfer_room={transfer_room(decode_req)}"
+                 )
+                 is_propagated = False
+                 failure_reason = "KV transfer failed"
+@@ -2794,7 +3030,10 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
+                     self.enable_deferred_kv_release
+                     and decode_req.kv_receiver.kv_mgr.enable_deferred_decode_kv_release
+                 )
+-                if deferrable and not decode_req.kv_receiver.abort_notified:
++                if deferrable and (
++                    not decode_req.kv_receiver.abort_notified
++                    or getattr(decode_req, "c4_window", None) is not None
++                ):
+                     # A failure decode did not initiate (prefill fault, transport
+                     # error, hicache restore failure) can still have sibling-rank
+                     # writes in flight toward these pages. force_arm: a partial
+@@ -2835,7 +3074,8 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
+                         decode_req
+                     ):
+                         continue
+-                self._commit_transfer_to_req(decode_req)
++                if self._commit_transfer_to_req(decode_req) is False:
++                    continue
+                 indices_to_remove.add(i)
+                 # Check if request was aborted due to corruption
+                 if isinstance(decode_req.req.finished_reason, FINISH_ABORT):
+@@ -2868,11 +3108,9 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
+                 # Held for deferred release; metadata buffer freed at resolve time.
+                 continue
+             if self.enable_staging and self.staging_handler.is_staging_room(
+-                self.queue[i].req.bootstrap_room
++                transfer_room(self.queue[i])
+             ):
+-                self.staging_handler.unregister_decode_req(
+-                    self.queue[i].req.bootstrap_room
+-                )
++                self.staging_handler.unregister_decode_req(transfer_room(self.queue[i]))
+             idx = self.queue[i].metadata_buffer_index
+             assert idx != -1
+             # Reset so the next owner sees actual_room == 0 ("not yet written")
+@@ -2907,7 +3145,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
+         )
+ 
+     def _do_release(self, decode_req: DecodeRequest, idx: int) -> None:
+-        room = decode_req.req.bootstrap_room
++        room = transfer_room(decode_req)
+         if self.enable_staging and self.staging_handler.is_staging_room(room):
+             self.staging_handler.unregister_decode_req(room)
+         # release pre-allocated kv cache, but don't insert into the tree since it's failed
+@@ -2938,21 +3176,26 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
+         """Release drained transfers; device destinations may also time out."""
+         if not self._deferred_releases:
+             return
+-        host_ready = torch.tensor(
+-            [
+-                req.kv_receiver.is_abort_release_safe()
+-                for req, _, _, _, _ in self._deferred_releases
+-                if self.enable_host_receive and req.host_staged
+-            ],
+-            dtype=torch.int32,
+-        )
++        now = time.monotonic()
++        ready = []
++        for req, _, _, _, acks in self._deferred_releases:
++            if getattr(req, "c4_window", None) is not None:
++                receiver = req.kv_receiver
++                drained = receiver.kv_mgr.is_abort_release_safe(
++                    transfer_room(req), acks
++                )
++                if not drained:
++                    receiver.retry_deferred_abort(now)
++                ready.append(drained and req.c4_window.publication_ready(req))
++            elif self.enable_host_receive and req.host_staged:
++                ready.append(req.kv_receiver.is_abort_release_safe())
++        host_ready = torch.tensor(ready, dtype=torch.int32)
+         if host_ready.numel() and torch.distributed.get_world_size(self.gloo_group) > 1:
+             # Admission must see identical host capacity and page order on every rank.
+             torch.distributed.all_reduce(
+                 host_ready, op=torch.distributed.ReduceOp.MIN, group=self.gloo_group
+             )
+         host_ready = iter(host_ready.tolist())
+-        now = time.monotonic()
+         still_held = []
+         to_release = []
+         for (
+@@ -2962,8 +3205,10 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
+             idx,
+             required_acks,
+         ) in self._deferred_releases:
+-            room = decode_req.req.bootstrap_room
+-            if self.enable_host_receive and decode_req.host_staged:
++            room = transfer_room(decode_req)
++            if (self.enable_host_receive and decode_req.host_staged) or getattr(
++                decode_req, "c4_window", None
++            ) is not None:
+                 if next(host_ready):
+                     to_release.append((decode_req, start_time, idx, room, True))
+                 else:
+@@ -3004,6 +3249,10 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
+ 
+     def release_memory_occupation(self):
+         """Clean up in-flight transfers before releasing GPU memory."""
++        if any(getattr(req, "c4_window", None) is not None for req in self.queue) or any(
++            getattr(req, "c4_window", None) is not None for req, *_ in self._deferred_releases
++        ):
++            raise RuntimeError("Drain C4 transfers before releasing memory")
+         self.queue.clear()
+         # Pool is being torn down; drop held entries without per-request release.
+         self._deferred_releases.clear()
 diff --git a/python/sglang/srt/disaggregation/mooncake/conn.py b/python/sglang/srt/disaggregation/mooncake/conn.py
-index 04714abf249ee3f03d97f888bd1c7eb890a8acad..69aa3081f8b3ef053a8169b182ddfb78758b60c3 100644
+index 04714abf249ee3f03d97f888bd1c7eb890a8acad..0df7aafa75284652af1ed8908789f37332d5faf1 100644
 --- a/python/sglang/srt/disaggregation/mooncake/conn.py
 +++ b/python/sglang/srt/disaggregation/mooncake/conn.py
-@@ -101,6 +101,7 @@ class TransferInfo:
+@@ -7,7 +7,8 @@ import os
+ import struct
+ import threading
+ import time
+-from collections import defaultdict
++from collections import OrderedDict, defaultdict
++from contextlib import nullcontext
+ from typing import Dict, List, Optional, Set, Tuple, Union
+ 
+ import numpy as np
+@@ -101,6 +102,7 @@ class TransferInfo:
      is_dummy: bool
      decode_prefix_len: Optional[int] = None
      dst_device_kv_indices: Optional[npt.NDArray[np.int32]] = None
@@ -493,7 +1169,7 @@ index 04714abf249ee3f03d97f888bd1c7eb890a8acad..69aa3081f8b3ef053a8169b182ddfb78
      # Note: always put the optional staging field at the final (it will be set through 'STAGING_RSP' pkg when needed)
      staging: Optional[StagingTransferInfo] = None
  
-@@ -134,6 +135,7 @@ class TransferInfo:
+@@ -134,6 +136,7 @@ class TransferInfo:
                  if len(msg) > 9 and msg[9] != b""
                  else None
              ),
@@ -501,7 +1177,7 @@ index 04714abf249ee3f03d97f888bd1c7eb890a8acad..69aa3081f8b3ef053a8169b182ddfb78
          )
  
  
-@@ -160,6 +162,7 @@ class KVArgsRegisterInfo:
+@@ -160,6 +163,7 @@ class KVArgsRegisterInfo:
      requires_dcp_relayout: bool = False
      dcp_token_item_lens: Optional[List[int]] = None
      dst_kv_item_lens: List[int] = dataclasses.field(default_factory=list)
@@ -509,7 +1185,7 @@ index 04714abf249ee3f03d97f888bd1c7eb890a8acad..69aa3081f8b3ef053a8169b182ddfb78
      staging_base_ptr: int = 0
      staging_total_size: int = 0
      staging: Optional[StagingRegisterInfo] = None
-@@ -175,7 +178,8 @@ class KVArgsRegisterInfo:
+@@ -175,7 +179,8 @@ class KVArgsRegisterInfo:
              dst_aux_ptrs=list(struct.unpack(f"{len(msg[5]) // 8}Q", msg[5])),
              dst_state_data_ptrs=unpack_int_lists(msg[6], "Q"),
              dst_tp_rank=int(msg[7].decode("ascii")),
@@ -519,7 +1195,16 @@ index 04714abf249ee3f03d97f888bd1c7eb890a8acad..69aa3081f8b3ef053a8169b182ddfb78
              dst_kv_item_len=int(msg[9].decode("ascii")),
              dst_state_item_lens=(
                  unpack_int_lists(msg[10], "I") if len(msg) > 10 else []
-@@ -377,7 +381,14 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
+@@ -239,6 +244,8 @@ def _uses_flat_entry_layout(
+ 
+ 
+ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
++    _early_sender_rooms: Optional[Set[int]] = None
++    _MAX_CANCELLED_C4_ATTEMPTS = 65536
+     AUX_DATA_HEADER = b"AUX_DATA"
+     # Implements teardown() below, so runtime PD role switching is supported.
+     supports_role_switch = True
+@@ -377,7 +384,14 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                      seen.add((ptr, length))
                      regions.append((ptr, length))
  
@@ -535,18 +1220,60 @@ index 04714abf249ee3f03d97f888bd1c7eb890a8acad..69aa3081f8b3ef053a8169b182ddfb78
          add(self.kv_args.aux_data_ptrs, self.kv_args.aux_data_lens)
          for ptrs, lens in zip(
              self.kv_args.state_data_ptrs, self.kv_args.state_data_lens
-@@ -389,7 +400,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
+@@ -389,7 +403,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
          regions = self._registerable_regions()
          if regions:
              ptrs, lens = zip(*regions)
 -            self.engine.batch_register(list(ptrs), list(lens))
 +            status = self.engine.batch_register(list(ptrs), list(lens))
++            if getattr(self.kv_args, "require_c4_registration", False) and status != 0:
++                raise RuntimeError(f"Paged C4 Mooncake registration failed: {status}")
 +            if self.kv_args.requires_direct_kv and status != 0:
 +                raise RuntimeError(f'Canonical KV registration failed: {status}')
  
      def deregister_buffer_to_engine(self):
          regions = self._registerable_regions()
-@@ -2538,6 +2551,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
+@@ -2428,6 +2446,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
+         worker_index=0,
+     ):
+         staging_strategy = None
++        # Early Mooncake counts queued chunks before handing them off. The
++        # scheduler and worker must not lose a concurrent increment/decrement.
++        count_lock = getattr(self, "_sender_lock", None) or nullcontext()
+         if self.enable_trace:
+             trace_set_thread_info(
+                 f"mooncake transfer worker {worker_index}",
+@@ -2451,12 +2472,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
+                         MooncakeRequestStage.MOONCAKE_WORKER_SEND.level,
+                     )
+ 
+-                # Counted at dequeue, before the status check, so
+-                # `outstanding == 0` means nothing is dequeued or in flight --
+-                # the predicate the abort ack relies on. The flag survives
+-                # re-enqueue on defer.
++                # Other paths count at dequeue. A deferred chunk keeps its
++                # original count across re-enqueue.
+                 if not kv_chunk.staging_counted:
+-                    self._staging_outstanding[kv_chunk.room] += 1
++                    with count_lock:
++                        self._staging_outstanding[kv_chunk.room] += 1
+                     kv_chunk.staging_counted = True
+ 
+                 # Under overlap scheduling an early cached-prefix send can
+@@ -2485,7 +2505,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
+                             MooncakeRequestStage.MOONCAKE_WORKER_SEND.level,
+                             thread_finish_flag=True,
+                         )
+-                    self._staging_outstanding.pop(kv_chunk.room, None)
++                    with count_lock:
++                        # Other chunks for this room may still be queued.
++                        self._staging_outstanding[kv_chunk.room] -= 1
++                        if self._staging_outstanding[kv_chunk.room] == 0:
++                            self._staging_outstanding.pop(kv_chunk.room)
+                     if self.enable_deferred_decode_kv_release:
+                         # Skipped => nothing written for this aborted room; ack.
+                         self._maybe_ack_drained_abort(kv_chunk.room)
+@@ -2538,6 +2562,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                          is_dcp_transfer = (
                              target_rank_registration_info.requires_dcp_relayout
                          )
@@ -555,7 +1282,7 @@ index 04714abf249ee3f03d97f888bd1c7eb890a8acad..69aa3081f8b3ef053a8169b182ddfb78
                          chunked_dst_device_kv_indice = None
                          if is_dcp_transfer:
                              if req.dst_device_kv_indices is not None:
-@@ -2584,6 +2599,16 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
+@@ -2584,6 +2610,16 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                              or skip_kv
                          ):
                              ret = 0
@@ -572,7 +1299,253 @@ index 04714abf249ee3f03d97f888bd1c7eb890a8acad..69aa3081f8b3ef053a8169b182ddfb78
                          elif is_dcp_transfer:
                              dcp_token_item_lens = (
                                  target_rank_registration_info.dcp_token_item_lens
-@@ -3299,6 +3324,11 @@ class MooncakeKVReceiver(MooncakeFailureExceptionMixin, CommonKVReceiver):
+@@ -2770,38 +2806,38 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
+                 if staging_deferred:
+                     continue
+ 
+-                self._staging_outstanding[kv_chunk.room] -= 1
++                with count_lock:
++                    self._staging_outstanding[kv_chunk.room] -= 1
++                    # Tear down only when no chunk is still outstanding and the room
++                    # has concluded: already cleared, Success, or a Failed *last*
++                    # chunk. A non-last Failed chunk keeps the room (more chunks may
++                    # follow), not on the last chunk alone since an earlier deferred
++                    # chunk may still need to transfer.
++                    if self._staging_outstanding.get(kv_chunk.room, 0) <= 0 and (
++                        kv_chunk.room not in self.request_status
++                        or self.check_status(kv_chunk.room) == KVPoll.Success
++                        or (
++                            kv_chunk.is_last_chunk
++                            and self.check_status(kv_chunk.room) == KVPoll.Failed
++                        )
++                    ):
++                        self.transfer_infos.pop(kv_chunk.room, None)
++                        self.req_to_decode_prefix_len.pop(kv_chunk.room, None)
++                        if self.enable_staging:
++                            # Purge prefetch bookkeeping for the finished room.
++                            # Snapshot first: the scheduler thread adds concurrently.
++                            for key in list(self._staging_ctx.prefetch_requested):
++                                if key[0] == kv_chunk.room:
++                                    self._staging_ctx.prefetch_requested.discard(key)
++                            self._staging_ctx.prefetched_rooms.discard(kv_chunk.room)
++                        # Publish worker cleanup last: deferred allocation must not
++                        # acknowledge Success while this worker can still erase
++                        # bookkeeping for a subsequent transfer using the same room.
++                        self._staging_outstanding.pop(kv_chunk.room, None)
+                 if self.enable_deferred_decode_kv_release:
+-                    # In-flight write finished; if aborted and nothing outstanding,
+-                    # the pages are idle -> release the held ack.
++                    # ACK may send or take the sender lock. Finish the local
++                    # bookkeeping first and never hold that lock across I/O.
+                     self._maybe_ack_drained_abort(kv_chunk.room)
+-                # Tear down only when no chunk is still outstanding and the room
+-                # has concluded: already cleared, Success, or a Failed *last*
+-                # chunk. A non-last Failed chunk keeps the room (more chunks may
+-                # follow), not on the last chunk alone since an earlier deferred
+-                # chunk may still need to transfer.
+-                if self._staging_outstanding.get(kv_chunk.room, 0) <= 0 and (
+-                    kv_chunk.room not in self.request_status
+-                    or self.check_status(kv_chunk.room) == KVPoll.Success
+-                    or (
+-                        kv_chunk.is_last_chunk
+-                        and self.check_status(kv_chunk.room) == KVPoll.Failed
+-                    )
+-                ):
+-                    if kv_chunk.room in self.transfer_infos:
+-                        self.transfer_infos.pop(kv_chunk.room)
+-                    self.req_to_decode_prefix_len.pop(kv_chunk.room, None)
+-                    if self.enable_staging:
+-                        # Purge prefetch bookkeeping for the finished room.
+-                        # Snapshot first: the scheduler thread adds concurrently.
+-                        for key in list(self._staging_ctx.prefetch_requested):
+-                            if key[0] == kv_chunk.room:
+-                                self._staging_ctx.prefetch_requested.discard(key)
+-                        self._staging_ctx.prefetched_rooms.discard(kv_chunk.room)
+-                    # Publish worker cleanup last: deferred allocation must not
+-                    # acknowledge Success while this worker can still erase
+-                    # bookkeeping for a subsequent transfer using the same room.
+-                    self._staging_outstanding.pop(kv_chunk.room, None)
+ 
+             except Exception as e:
+                 # NOTE(shangming): Remove this when we make sure the transfer thread is bug-free
+@@ -2832,6 +2868,26 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
+         self, notification: AbortNotification, room_active: bool
+     ) -> None:
+         room = notification.room
++        if notification.c4_attempt is not None and self._early_sender_rooms is not None:
++            # HTTP and ZMQ can arrive in either order. Fence this attempt
++            # before orphan cleanup or ACK, including on ranks without a
++            # sender. A retry must not fail a subsequent user of the room.
++            key = (room, f"{notification.c4_attempt:016x}")
++            with self._sender_lock:
++                cancelled = self._cancelled_c4_attempts
++                now = time.monotonic()
++                while cancelled and next(iter(cancelled.values())) <= now:
++                    cancelled.popitem(last=False)
++                if key in cancelled:
++                    room_active = False
++                else:
++                    if len(cancelled) >= self._MAX_CANCELLED_C4_ATTEMPTS:
++                        cancelled.popitem(last=False)
++                    cancelled[key] = now + self.bootstrap_timeout
++                    # Sender creation may have raced the initial status read.
++                    room_active = self.request_status.get(room) not in (
++                        None, KVPoll.Success
++                    )
+         if room_active:
+             self.update_status(room, KVPoll.Failed)
+ 
+@@ -2882,7 +2938,37 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
+         except Exception as exc:
+             logger.debug("Failed to send ABORT_ACK for room %s: %s", room, exc)
+ 
++    def _send_abort_acks(self, room, targets):
++        # Called only after the normal outstanding-write and poison checks.
++        # Rebootstrap can publish a destination before the TP vote cancels
++        # /generate. In that case no sender will ever clear the room.
++        if targets and len(targets) == 1 and self._early_sender_rooms is not None:
++            with self._sender_lock:
++                peers = self.transfer_infos.get(room, {})
++                if (
++                    room not in self._early_sender_rooms
++                    and self.request_status.get(room) == KVPoll.Failed
++                    and len(peers) == 1
++                ):
++                    peer = next(iter(peers.values()))
++                    if (
++                        peer.required_dst_info_num == 1
++                        and not peer.is_dummy
++                        and peer.dst_device_kv_indices is not None
++                        and (peer.endpoint, peer.dst_port) in targets
++                    ):
++                        self.transfer_infos.pop(room, None)
++                        self.req_to_decode_prefix_len.pop(room, None)
++                        self.request_status.pop(room, None)
++        # Retire before ACK so the next generation can reuse the room.
++        # Never hold the ownership lock during network I/O.
++        super()._send_abort_acks(room, targets)
++
+     def start_prefill_thread(self):
++        if self.enable_deferred_decode_kv_release and not self.defer_decode_allocation:
++            self._sender_lock = threading.Lock()
++            self._early_sender_rooms = set()
++            self._cancelled_c4_attempts = OrderedDict()
+         recv = self._make_worker_recv(self.server_socket)
+ 
+         def bootstrap_thread():
+@@ -3062,8 +3148,17 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
+         if trace_ctx is None:
+             trace_ctx = TraceNullContext()
+ 
++        # An aborted room must not reopen with old source indices still in
++        # the queue. Count each early transfer once, including queued work.
++        counted = getattr(self, "_early_sender_rooms", None) is not None
++        if counted:
++            with self._sender_lock:
++                if self.request_status.get(bootstrap_room) in (None, KVPoll.Failed):
++                    return
++                self._staging_outstanding[bootstrap_room] += 1
+         self.transfer_queues[shard_idx].put(
+             TransferKVChunk(
++                staging_counted=counted,
+                 room=bootstrap_room,
+                 prefill_kv_indices=kv_indices,
+                 index_slice=index_slice,
+@@ -3151,7 +3246,27 @@ class MooncakeKVSender(MooncakeFailureExceptionMixin, CommonKVSender):
+         bootstrap_addr: str,
+         bootstrap_room: int,
+         req_has_disagg_prefill_dp_rank: bool = False,
++        request_id: str = "",
+     ):
++        # Claim the room before publishing any status visible to bootstrap.
++        if mgr._early_sender_rooms is not None:
++            with mgr._sender_lock:
++                _, marker, attempt = (request_id or "").rpartition("-c4-")
++                if marker and mgr._cancelled_c4_attempts.get(
++                    (bootstrap_room, attempt), 0
++                ) > time.monotonic():
++                    # Join the normal TP failure vote without opening, clearing
++                    # or consuming the failure reason of a reused room.
++                    self.kv_mgr = mgr
++                    self.bootstrap_room = bootstrap_room
++                    self._owns_bootstrap_room = False
++                    self.conclude_state = KVPoll.Failed
++                    return
++                mgr._early_sender_rooms.add(bootstrap_room)
++                if marker:
++                    # Establish the room under the same lock as the cancellation
++                    # check. CommonKVSender initialization may perform I/O.
++                    mgr.update_status(bootstrap_room, KVPoll.Bootstrapping)
+         super().__init__(
+             mgr,
+             bootstrap_addr,
+@@ -3161,6 +3276,56 @@ class MooncakeKVSender(MooncakeFailureExceptionMixin, CommonKVSender):
+         self.init_time = time.time()
+         self._init_trace_ctx()
+ 
++    def failure_exception(self):
++        if self.kv_mgr._early_sender_rooms is not None and not self._owns_bootstrap_room:
++            raise KVTransferError(self.bootstrap_room, "Cancelled C4 recompute")
++        super().failure_exception()
++
++    def clear(self) -> None:
++        if self.kv_mgr._early_sender_rooms is not None and not self._owns_bootstrap_room:
++            return
++        super().clear()
++        if self.kv_mgr._early_sender_rooms is not None:
++            with self.kv_mgr._sender_lock:
++                self.kv_mgr._early_sender_rooms.discard(self.bootstrap_room)
++                # A non-final chunk may have completed before cancellation.
++                counts = self.kv_mgr._staging_outstanding
++                if counts.get(self.bootstrap_room) == 0:
++                    counts.pop(self.bootstrap_room, None)
++                self._owns_bootstrap_room = False
++
++    @property
++    def requires_source_drain(self) -> bool:
++        return self.kv_mgr._early_sender_rooms is not None
++
++    def stop_and_check_source_drain(self) -> bool:
++        """Latch the TP failure on this peer before sampling its local readers."""
++        if not self._owns_bootstrap_room:
++            return True
++        room = self.bootstrap_room
++        mgr = self.kv_mgr
++        # Keep advertising Failed, including on peers that previously cached
++        # Success. The scheduler votes on source readiness separately.
++        self.conclude_state = KVPoll.Failed
++        with mgr._sender_lock:
++            mgr.update_status(room, KVPoll.Failed)
++            # A failed synchronous submission can outlive its worker.
++            # No timeout makes such a source safe to recycle.
++            return (
++                mgr._staging_outstanding.get(room, 0) == 0
++                and room not in mgr._deferred_ack_poisoned_rooms
++            )
++
++    def clear_after_terminal_abort(self) -> None:
++        if self.kv_mgr._early_sender_rooms is None or not self._owns_bootstrap_room:
++            return
++        # CommonKVSender.clear leaves outstanding writes, poison and pending
++        # ACKs to the transfer worker. Only this terminal path consumes the
++        # local reason without a subsequent failure_exception().
++        self.clear()
++        with self.kv_mgr.failure_lock:
++            self.kv_mgr.failure_records.pop(self.bootstrap_room, None)
++
+     @mooncake_trace_func(MooncakeRequestStage.MOONCAKE_SEND)
+     def send(
+         self,
+@@ -3248,6 +3413,8 @@ class MooncakeKVSender(MooncakeFailureExceptionMixin, CommonKVSender):
+         self.trace_ctx.trace_req_start()
+ 
+     def abort(self):
++        if not self._owns_bootstrap_room:
++            return
+         super().abort()
+         self.trace_ctx.abort(abort_info={"reason": "Aborted"})
+         self.trace_ctx.trace_req_finish()
+@@ -3299,6 +3466,11 @@ class MooncakeKVReceiver(MooncakeFailureExceptionMixin, CommonKVReceiver):
              )
              dst_tp_rank = str(tp_rank).encode("ascii")
              dst_attn_tp_size = str(self.kv_mgr.attn_tp_size).encode("ascii")
@@ -584,7 +1557,7 @@ index 04714abf249ee3f03d97f888bd1c7eb890a8acad..69aa3081f8b3ef053a8169b182ddfb78
              dst_kv_item_len = str(kv_item_len).encode("ascii")
              dst_dcp_size = str(self.kv_mgr.dcp_size).encode("ascii")
              dst_dcp_rank = str(self.kv_mgr.dcp_rank).encode("ascii")
-@@ -3365,6 +3395,7 @@ class MooncakeKVReceiver(MooncakeFailureExceptionMixin, CommonKVReceiver):
+@@ -3365,6 +3537,7 @@ class MooncakeKVReceiver(MooncakeFailureExceptionMixin, CommonKVReceiver):
          state_indices: Optional[List] = None,
          decode_prefix_len: Optional[int] = None,
          device_kv_indices: Optional[npt.NDArray[np.int32]] = None,
@@ -592,7 +1565,7 @@ index 04714abf249ee3f03d97f888bd1c7eb890a8acad..69aa3081f8b3ef053a8169b182ddfb78
      ):
          if self.bootstrap_infos is None:
              self.kv_mgr.record_failure(
-@@ -3408,6 +3439,7 @@ class MooncakeKVReceiver(MooncakeFailureExceptionMixin, CommonKVReceiver):
+@@ -3408,6 +3581,7 @@ class MooncakeKVReceiver(MooncakeFailureExceptionMixin, CommonKVReceiver):
                                  if not is_dummy and device_kv_indices is not None
                                  else b""
                              ),
@@ -600,6 +1573,179 @@ index 04714abf249ee3f03d97f888bd1c7eb890a8acad..69aa3081f8b3ef053a8169b182ddfb78
                          ]
                      )
              except zmq.ZMQError:
+diff --git a/python/sglang/srt/disaggregation/prefill.py b/python/sglang/srt/disaggregation/prefill.py
+index 27414f266cedf6adbc77be8e5a39f0804657ab38..d5ff7c7539d16535e4011b05537948da52edb472 100644
+--- a/python/sglang/srt/disaggregation/prefill.py
++++ b/python/sglang/srt/disaggregation/prefill.py
+@@ -50,6 +50,7 @@ from sglang.srt.disaggregation.utils import (
+     MetadataBuffers,
+     ReqToMetadataIdxAllocator,
+     TransferBackend,
++    _all_reduce_polls,
+     build_kv_layer_ids,
+     build_staging_slot_metadata,
+     get_dsa_tail_state_indices,
+@@ -141,6 +142,51 @@ def _transfer_start_layer(*, pool, hf_text_config) -> int:
+     )
+ 
+ 
++def abort_terminal_prefill_sender(scheduler, req) -> bool:
++    """Return whether the inflight queue now owns the aborted source buffers."""
++    sender = getattr(req, "disagg_kv_sender", None)
++    if sender is None or not hasattr(sender, "abort"):
++        return False
++    if getattr(sender, "requires_source_drain", False) is True:
++        # Waiting and partial-prefill cancellation may follow an early chunk.
++        # The caller handles the client response. Keep the source visible to
++        # the compaction gate and use the same TP drain as a failed last chunk.
++        if not getattr(req, "_prefill_abort_draining", False):
++            req._prefill_abort_draining = True
++            req.pending_bootstrap = False
++            scheduler.disagg_prefill_inflight_queue.append(req)
++            sender.abort()
++        return True
++    try:
++        sender.abort()
++    finally:
++        cleanup = getattr(sender, "clear_after_terminal_abort", None)
++        if cleanup is not None:
++            cleanup()
++    return False
++
++
++def _gate_failed_sources(scheduler, polls):
++    # Failed wins the ordinary MIN poll even when another rank is still
++    # reading its source. Stop every peer first, then vote on readiness.
++    # Only globally failed entries participate, in the same order everywhere.
++    failed = []
++    ready = []
++    for i, poll in enumerate(polls):
++        if poll != KVPoll.Failed:
++            continue
++        sender = scheduler.disagg_prefill_inflight_queue[i].disagg_kv_sender
++        if getattr(sender, "requires_source_drain", False) is True:
++            failed.append(i)
++            ready.append(int(sender.stop_and_check_source_drain()))
++    if failed:
++        ready = _all_reduce_polls(ready, scheduler.attn_tp_cpu_group)
++        ready = _all_reduce_polls(ready, scheduler.attn_cp_cpu_group)
++        for i, drained in zip(failed, ready):
++            if not drained:
++                polls[i] = KVPoll.Transferring
++
++
+ def maybe_release_metadata_buffer(
+     req: Req, allocator: ReqToMetadataIdxAllocator
+ ) -> None:
+@@ -388,6 +434,7 @@ class PrefillBootstrapQueue:
+             bootstrap_addr=f"{req.bootstrap_host}:{self.bootstrap_port}",
+             bootstrap_room=req.bootstrap_room,
+             req_has_disagg_prefill_dp_rank=req.disagg_prefill_dp_rank is not None,
++            **({"request_id": req.rid} if backend == TransferBackend.MOONCAKE else {}),
+         )
+         self._process_req(req)
+         req.pending_bootstrap = True
+@@ -572,9 +619,8 @@ class SchedulerDisaggregationPrefillMixin:
+ 
+     def release_aborted_prefill_waiting_req(self: Scheduler, req: Req) -> None:
+         self.clear_pending_chunk_send(req)
+-        sender = getattr(req, "disagg_kv_sender", None)
+-        if sender is not None and hasattr(sender, "abort"):
+-            sender.abort()
++        if abort_terminal_prefill_sender(self, req):
++            return
+         maybe_release_metadata_buffer(req, self.req_to_metadata_buffer_idx_allocator)
+         if req.kv.holds_kv or req.kv.holds_mamba:
+             release_kv_cache(req, self.tree_cache, checkpoint=False)
+@@ -1123,6 +1169,9 @@ class SchedulerDisaggregationPrefillMixin:
+             self.attn_tp_cpu_group,
+         )
+ 
++        if KVPoll.Failed in polls:
++            _gate_failed_sources(self, polls)
++
+         undone_reqs: List[Req] = []
+         # Check .poll() for the reqs in disagg_prefill_inflight_queue. If Success, respond to the client and remove it from the queue
+         for req, poll in zip(self.disagg_prefill_inflight_queue, polls):
+@@ -1146,6 +1195,16 @@ class SchedulerDisaggregationPrefillMixin:
+                     undone_reqs.append(req)
+                     continue
+ 
++            if getattr(req, "_prefill_abort_draining", False) is True:
++                if poll != KVPoll.Failed:
++                    undone_reqs.append(req)
++                    continue
++                req.disagg_kv_sender.clear_after_terminal_abort()
++                maybe_release_metadata_buffer(req, self.req_to_metadata_buffer_idx_allocator)
++                if req.kv.holds_kv or req.kv.holds_mamba:
++                    release_kv_cache(req, self.tree_cache, checkpoint=False)
++                continue
++
+             if req.pending_bootstrap:
+                 # Parked: prefill finished before bootstrap completed.
+                 if self.handle_pending_bootstrap(req, poll):
+@@ -1288,10 +1347,12 @@ class SchedulerDisaggregationPrefillMixin:
+             # A bootstrap failure or earlier abort already retired it.
+             return False
+ 
++        if getattr(req, "_prefill_abort_draining", False) is True:
++            return False
+         sender = req.disagg_kv_sender
+         if sender is not None:
+             try:
+-                sender.abort()
++                abort_terminal_prefill_sender(self, req)
+             except Exception:
+                 # Transport notification is best effort; local ownership must
+                 # still be released or the next idle invariant check will fail.
+@@ -1299,9 +1360,11 @@ class SchedulerDisaggregationPrefillMixin:
+ 
+         if req.to_finish is not None and not req.finished():
+             req.update_finish_state()
+-        maybe_release_metadata_buffer(req, self.req_to_metadata_buffer_idx_allocator)
+         req.pending_bootstrap = False
+         self.tree_cache.finish(req.cache_request_handle, CacheRequestOutcome.ABORT)
++        if getattr(req, "_prefill_abort_draining", False) is True:
++            return True
++        maybe_release_metadata_buffer(req, self.req_to_metadata_buffer_idx_allocator)
+         if req.kv.holds_kv or req.kv.holds_mamba:
+             release_kv_cache(req, self.tree_cache, checkpoint=False)
+         return True
+diff --git a/python/sglang/srt/disaggregation/utils.py b/python/sglang/srt/disaggregation/utils.py
+index 4869439a7c4e1c62146c8c4b777dd326eacb8e8c..1019259097d7359f103dd48217e62ef68db4355e 100644
+--- a/python/sglang/srt/disaggregation/utils.py
++++ b/python/sglang/srt/disaggregation/utils.py
+@@ -241,6 +241,11 @@ def _is_fake_transfer(req: Req) -> bool:
+     )
+ 
+ 
++def transfer_room(decode_req) -> int:
++    """The wire key belongs to a transfer. Routing still uses the client room."""
++    return getattr(decode_req, "c4_rebootstrap_room", None) or decode_req.req.bootstrap_room
++
++
+ def _apply_metadata_gate(polls, decode_reqs, metadata_buffers) -> None:
+     """Downgrade Success → Transferring for requests whose metadata hasn't landed.
+ 
+@@ -255,7 +260,17 @@ def _apply_metadata_gate(polls, decode_reqs, metadata_buffers) -> None:
+             actual_room = metadata_buffers.bootstrap_room[
+                 decode_req.metadata_buffer_index, 0
+             ].item()
+-            if actual_room == 0:
++            # Use the existing TP MIN for C4 event completion. A locally
++            # completed copy must not release its pages ahead of its peers.
++            c4 = getattr(decode_req, "c4_window", None)
++            # A failed local write outranks an unfinished event on any peer.
++            # The deferred release queue checks those events again for drain.
++            if c4 is not None and (
++                c4.publication_failed(decode_req)
++                or (actual_room and actual_room != transfer_room(decode_req))
++            ):
++                polls[i] = int(KVPoll.Failed)
++            elif actual_room == 0 or (c4 is not None and not c4.publication_ready(decode_req)):
+                 polls[i] = int(KVPoll.Transferring)
+ 
+ 
 diff --git a/python/sglang/srt/distributed/device_communicators/flash_ag_index.py b/python/sglang/srt/distributed/device_communicators/flash_ag_index.py
 new file mode 100644
 index 0000000000000000000000000000000000000000..ae78a31c6653f26108973536ee5fa9f918776a7e
@@ -2339,10 +3485,18 @@ index 7830129f0839afa07bc62f854e1849683f6a37bb..00c0e7ee8799012903f3460433af1b07
      token_usage: float = 0.0
      gen_throughput: float = 0.0
 diff --git a/python/sglang/srt/managers/scheduler.py b/python/sglang/srt/managers/scheduler.py
-index 79efa0bacc63b49c08540af6bcc644576e1b12a0..33c6fbbd7e365ea8cd51e7a42287ac26273ca5ef 100644
+index 79efa0bacc63b49c08540af6bcc644576e1b12a0..21d58a223cb54acde7b32b674af95f9bd374b2f0 100644
 --- a/python/sglang/srt/managers/scheduler.py
 +++ b/python/sglang/srt/managers/scheduler.py
-@@ -1879,6 +1879,8 @@ class Scheduler(
+@@ -91,6 +91,7 @@ from sglang.srt.disaggregation.kv_events import uses_dynamo_format
+ from sglang.srt.disaggregation.prefill import (
+     PrefillBootstrapQueue,
+     SchedulerDisaggregationPrefillMixin,
++    abort_terminal_prefill_sender,
+     maybe_release_metadata_buffer,
+ )
+ from sglang.srt.disaggregation.utils import (
+@@ -1879,6 +1880,8 @@ class Scheduler(
          if self.hisparse_coordinator is not None:
              self.hisparse_coordinator.destroy()
          self.tree_cache.release_host_resources()
@@ -2351,6 +3505,30 @@ index 79efa0bacc63b49c08540af6bcc644576e1b12a0..33c6fbbd7e365ea8cd51e7a42287ac26
          if self.decode_offload_manager is not None:
              self.decode_offload_manager.release_host_resources()
          destroy_global_experts_capturer()
+@@ -3680,15 +3683,18 @@ class Scheduler(
+         prepare_abort(req, reason.message, reason.status_code)
+         req.time_stats.trace_ctx.abort(abort_info={"reason": reason.message})
+         req.to_finish = None
++        draining = False
+         if self.disaggregation_mode == DisaggregationMode.PREFILL:
+             self.clear_pending_chunk_send(req)
+-            req.disagg_kv_sender.abort()
+-            maybe_release_metadata_buffer(
+-                req, self.req_to_metadata_buffer_idx_allocator
+-            )
++            draining = abort_terminal_prefill_sender(self, req)
++            if not draining:
++                maybe_release_metadata_buffer(
++                    req, self.req_to_metadata_buffer_idx_allocator
++                )
+             req.pending_bootstrap = False
+         self._release_aborted_request(req)
+-        release_kv_cache(req, self.tree_cache, checkpoint=False)
++        if not draining:
++            release_kv_cache(req, self.tree_cache, checkpoint=False)
+ 
+         self.chunked_req = None
+         self._pending_chunked_abort_req = None
 diff --git a/python/sglang/srt/managers/scheduler_components/invariant_checker.py b/python/sglang/srt/managers/scheduler_components/invariant_checker.py
 index e1fd4233c6c58c6f7cd15c44f2a9347f78bc7ec9..7b9a4a9a737bf058b2242a16093219612ae7d461 100644
 --- a/python/sglang/srt/managers/scheduler_components/invariant_checker.py
@@ -4325,10 +5503,18 @@ index 488fa72667dd7990735c44840cf4750c9bc1b019..f13c6a77d12ca6c9373cf61cc8a106a2
          tp_cache_group=get_dp_tp_group().cpu_group,
          attn_cp_cache_group=parallel.attn_cp_group.cpu_group,
 diff --git a/python/sglang/srt/mem_cache/kv_cache_configurator.py b/python/sglang/srt/mem_cache/kv_cache_configurator.py
-index f49dd58f7e44be89472920f6b78e45dc5abdfdc3..f53b1854ffd7c093ccd03fa7b0f3e53a37eb35f9 100644
+index f49dd58f7e44be89472920f6b78e45dc5abdfdc3..f7bc158eeb15d432160d124878d9f54c64fff4bd 100644
 --- a/python/sglang/srt/mem_cache/kv_cache_configurator.py
 +++ b/python/sglang/srt/mem_cache/kv_cache_configurator.py
-@@ -460,8 +460,15 @@ class KVCacheConfigurator:
+@@ -335,6 +335,7 @@ class KVCacheConfigurator:
+     kv_shard_group: Optional[GroupCoordinator] = field(init=False)
+     is_hybrid_swa_mtp_draft: bool = field(init=False)
+     draft_swa_full_capacity: bool = field(init=False)
++    _ulacache_paged_configuration: Any = field(init=False, default=None, repr=False)
+ 
+     def __post_init__(self) -> None:
+         self.mambaish_config = mambaish_config(self.model_config)
+@@ -460,8 +461,15 @@ class KVCacheConfigurator:
              f"avail mem={get_available_gpu_memory(self.device, self.gpu_id):.2f} GB"
          )
  
@@ -4345,7 +5531,7 @@ index f49dd58f7e44be89472920f6b78e45dc5abdfdc3..f53b1854ffd7c093ccd03fa7b0f3e53a
              max_running_requests=sizes.max_running_requests,
              full_max_total_num_tokens=sizes.full_max_total_num_tokens,
              swa_max_total_num_tokens=swa_max_total_num_tokens,
-@@ -1628,6 +1635,9 @@ class KVCacheConfigurator:
+@@ -1628,6 +1636,9 @@ class KVCacheConfigurator:
          # selected by swapping in the PageMajorMHATokenToKVPool subclass. The
          # default keeps upstream's per-layer layout. The Mamba state pool is routed
          # separately via `mamba_envelope_layout` on the req-to-token pool above.
@@ -4355,7 +5541,7 @@ index f49dd58f7e44be89472920f6b78e45dc5abdfdc3..f53b1854ffd7c093ccd03fa7b0f3e53a
          enable_page_major = self._page_major_enabled()
          mha_pool_class = self._resolve_kv_pool_class(
              kind="mha",
-@@ -1763,6 +1773,7 @@ class KVCacheConfigurator:
+@@ -1763,6 +1774,7 @@ class KVCacheConfigurator:
          c4_state_dtype: Optional[torch.dtype],
          c128_state_dtype: Optional[torch.dtype],
          req_to_token_pool: ReqToTokenPool,
@@ -4363,7 +5549,7 @@ index f49dd58f7e44be89472920f6b78e45dc5abdfdc3..f53b1854ffd7c093ccd03fa7b0f3e53a
      ) -> KVCache:
          swa_page_size = get_schedule().page_size
          if not _is_npu:
-@@ -1793,7 +1804,7 @@ class KVCacheConfigurator:
+@@ -1793,7 +1805,7 @@ class KVCacheConfigurator:
              pool_cls = DSV4NPUTokenToKVPool
              kv_layout_kwargs = {}
          else:
@@ -4372,7 +5558,7 @@ index f49dd58f7e44be89472920f6b78e45dc5abdfdc3..f53b1854ffd7c093ccd03fa7b0f3e53a
              kv_layout, compressed_kv_layout = select_dsv4_kv_layout()
              kv_layout_kwargs = dict(
                  kv_layout=kv_layout, compressed_kv_layout=compressed_kv_layout
-@@ -2054,6 +2065,17 @@ class KVCacheConfigurator:
+@@ -2054,6 +2066,17 @@ class KVCacheConfigurator:
              pool_kwargs["layer_shard_size"] = dsa_cp_layer_shard_size
          else:
              PoolCls = dsa_pool_class
@@ -4390,7 +5576,7 @@ index f49dd58f7e44be89472920f6b78e45dc5abdfdc3..f53b1854ffd7c093ccd03fa7b0f3e53a
          if self.loc_space_scale > 1:
              pool_kwargs["dcp_replicated"] = True
          if _should_elide_dsa_index_k(is_draft_worker=self.is_draft_worker):
-@@ -2485,6 +2507,21 @@ class KVCacheConfigurator:
+@@ -2485,6 +2508,21 @@ class KVCacheConfigurator:
          token_to_kv_pool_allocator: Optional[BaseTokenToKVPoolAllocator],
      ) -> BaseTokenToKVPoolAllocator:
          # Initialize token_to_kv_pool_allocator
@@ -4826,7 +6012,7 @@ index 4efd2fda8a011cd9be75b5ba0fa0f064a5c0aff9..92fe9a09b0dd02d65f28daa1154b4072
          return DSV4PoolConfigurator(kvc)
      if kvc.is_hybrid_swa:
 diff --git a/python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py b/python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py
-index 321379c5a44308e3fe9c141d1aa3a034788dd07a..12cfe2f577051337e04250d92984a2cb58677e94 100644
+index 321379c5a44308e3fe9c141d1aa3a034788dd07a..91479d994c69cded88380c9b332f4a32c3bc179e 100644
 --- a/python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py
 +++ b/python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py
 @@ -119,6 +119,8 @@ from sglang.srt.utils.profile_utils import (
@@ -4878,6 +6064,17 @@ index 321379c5a44308e3fe9c141d1aa3a034788dd07a..12cfe2f577051337e04250d92984a2cb
          timer_ctx = device_timer_ctx(
              self.model_runner.device_timer, forward_batch.forward_mode.name.lower()
          )
+@@ -1608,6 +1629,10 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
+         )
+         with timer_ctx, self.backend.replay_session():
+             self.load_batch(forward_batch, pp_proxy_tensors)
++            # Replay skips the Python forward. Export and peer lookup read a
++            # stable device scalar, which must reflect this batch, not capture.
++            if prepare_c4 := getattr(pool, "prepare_c4_graph_replay", None):
++                prepare_c4(self.raw_bs, self.bs)
+             if envs.SGLANG_LOG_DECODE_GRAPH_KEY.get():
+                 logger.info(
+                     "Decode graph replay: worker=%s key_size=%s (%s) mode=%s raw_bs=%d%s",
 diff --git a/python/sglang/srt/models/deepseek_common/attention_forward_methods/forward_mha.py b/python/sglang/srt/models/deepseek_common/attention_forward_methods/forward_mha.py
 index a625079f5101802b138ceb86c51f2068c7ee96df..ec1fe558f91ed26922a67ea0d9f9bfa2cad9ea88 100644
 --- a/python/sglang/srt/models/deepseek_common/attention_forward_methods/forward_mha.py
@@ -9355,10 +10552,10 @@ index 0000000000000000000000000000000000000000..fcb0f0479bb11186edca3b0cceb572d6
 +    return _owner_binding
 diff --git a/python/sglang/srt/ulacache/native_cache_admission.py b/python/sglang/srt/ulacache/native_cache_admission.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..1608eba0b0e0644bcf5df04276c25803bd13f56c
+index 0000000000000000000000000000000000000000..bb82cf8b2a8dbaf89fe3d114fd1421803c640253
 --- /dev/null
 +++ b/python/sglang/srt/ulacache/native_cache_admission.py
-@@ -0,0 +1,169 @@
+@@ -0,0 +1,265 @@
 +"""Bind one logical history namespace to the original native pool sizing APIs."""
 +
 +
@@ -9372,19 +10569,27 @@ index 0000000000000000000000000000000000000000..1608eba0b0e0644bcf5df04276c25803
 +
 +
 +def _install_native_history_admission(configurator_type, *, total_token_capacity,
-+                                      validate_memory_budget, matches_target):
++                                      validate_memory_budget, matches_target, profile=None):
 +    original_init = configurator_type.__init__
 +    original_size = configurator_type.calculate_pool_sizes
 +    original_token_size = configurator_type.calculate_pool_sizes_from_max_tokens
 +
 +    def initialize(self, configurator, *args, **kwargs):
 +        original_init(self, configurator, *args, **kwargs)
++        if profile is not None:
++            self._ulacache_builder = configurator
 +        self._ulacache_history_target = (
 +            not configurator.is_draft_worker and matches_target(configurator))
 +
 +    def calculate(self, available_bytes, page_size):
 +        if not self._ulacache_history_target:
 +            return original_size(self, available_bytes, page_size)
++        if profile is not None:
++            bound = profile(self, available_bytes, page_size)
++            self._ulacache_builder._ulacache_paged_configuration = bound
++            usable = bound.allocation_plan.usable_history_token_capacity(page_size)
++            self._ulacache_history_capacity = usable + page_size
++            return original_token_size(self, usable, page_size)
 +        validate_memory_budget(available_bytes)
 +        capacity = total_token_capacity() if callable(total_token_capacity) else total_token_capacity
 +        if capacity <= page_size or capacity % page_size:
@@ -9393,7 +10598,8 @@ index 0000000000000000000000000000000000000000..1608eba0b0e0644bcf5df04276c25803
 +
 +    def calculate_from_tokens(self, max_total_num_tokens, page_size):
 +        if self._ulacache_history_target:
-+            capacity = total_token_capacity() if callable(total_token_capacity) else total_token_capacity
++            capacity = (self._ulacache_history_capacity if profile is not None else
++                total_token_capacity() if callable(total_token_capacity) else total_token_capacity)
 +            if max_total_num_tokens != capacity - page_size:
 +                raise ValueError('Native token constraints cannot resize the declared cache allocation plan')
 +        return original_token_size(self, max_total_num_tokens, page_size)
@@ -9425,10 +10631,97 @@ index 0000000000000000000000000000000000000000..1608eba0b0e0644bcf5df04276c25803
 +        matches_target=lambda configurator: is_deepseek_dsa(configurator.model_config.hf_config))
 +
 +
++def profile_paged_c4(configuration, native, available_bytes, page_size):
++    """Resolve one identical plan after weight loading, before allocating any KV."""
++    import logging
++    import math
++    import os
++    from dataclasses import replace
++
++    import torch
++    import torch.distributed as dist
++    from sglang.srt.runtime_context import get_exec, get_parallel, get_schedule
++    from sglang.srt.mem_cache.pool_host.base import host_memory_budget_bytes, ranks_per_host
++    from ulacache.storage.capacity import CacheMemoryBudget
++    from ulacache.storage.v4_capacity import C4Capacity, align
++
++    parallel = get_parallel()
++    group = parallel.attn_tp_group.cpu_group
++    requests = native.requested_max_running_requests_per_worker
++    graph = get_exec().graph.cuda_graph_config
++    if (page_size != 256 or not requests or native.swa_cap_tokens is None
++            or native._unified or native.c4_shrink_factor != 1 or native.is_speculative
++            or parallel.attn_tp_size != 4 or dist.get_world_size(group) != 4
++            or not get_schedule().disable_overlap_schedule
++            or graph.prefill.backend != 'disabled' or graph.decode.backend not in ('disabled', 'full')):
++        raise ValueError('C4 profiling requires ordinary TP4, capped SWA, disabled overlap, eager prefill and fixed concurrency')
++
++    def setting(name, default=None):
++        value = os.getenv('ULACACHE_C4_' + name)
++        return int(value) if value is not None else default
++
++    # SGLang has already subtracted model allocations and mem-fraction-static
++    # slack. Never let an operator override increase this post-load budget.
++    owners = configuration.storage_owner_count
++    if ranks_per_host() != owners:
++        raise ValueError('C4 TP4 requires all four owners on one host')
++    # HiCache already deducts its host reserve and divides by ranks per host.
++    host_free = host_memory_budget_bytes(auto_size=setting('HOST_TOKENS') is None)
++    host_cap = setting('HOST_BYTES')
++    if host_cap is not None:
++        host_free = min(host_free, host_cap // owners)
++    budgets = torch.tensor([min(available_bytes, setting('HBM_BYTES', available_bytes)),
++        host_free], dtype=torch.int64, device='cpu')
++    dist.all_reduce(budgets, op=dist.ReduceOp.MIN, group=group)
++    budget = CacheMemoryBudget(*budgets.tolist())
++    capture = graph.decode.backend == 'full'
++    queries = align(requests, 4)
++    if capture:
++        queries = max(queries, max(graph.decode.bs or [0]))
++    # V4's compressor metadata has one entry per input token, including
++    # non-completing positions. Reserve full token counts for the native writer.
++    writes = max(configuration.maximum_write_record_count, queries,
++        get_schedule().chunked_prefill_size or 0, get_schedule().max_prefill_tokens or 0)
++    receive_tokens = setting('RECEIVE_TOKENS', 0) if native.disaggregation_mode == 'decode' else 0
++    if native.disaggregation_mode == 'decode' and not receive_tokens:
++        raise ValueError('Decode requires an explicit C4 receive window')
++    geometry = C4Capacity(
++        requests=requests, context=native.context_len, queries=queries,
++        topk=configuration.maximum_selected_records, writes=writes,
++        prefill_rows=configuration.maximum_prefill_record_count,
++        layers=native.num_layers(4), page_bytes=round(64 * native._get_paged_kv_bytes_per_token(4)),
++        index_bytes_per_row=native.indexer_bytes_per_token,
++        c128_bytes_per_token=native.num_layers(128) * native._compressed_bytes_per_full_token(128),
++        swa_and_state_bytes=math.ceil(native._get_swa_fixed_bytes()
++            + native._get_c128_state_fixed_bytes(requests) + 256 * native.bytes_per_swa_token),
++        receive_tokens=receive_tokens,
++        graph_bytes=setting('GRAPH_BYTES', 2 << 30) if capture else 0,
++        communication_bytes=setting('COMMUNICATION_BYTES', 1 << 30))
++    plan = geometry.plan(budget, device=setting('DEVICE_TOKENS'), host=setting('HOST_TOKENS'),
++        device_floor=configuration.device_full_token_capacity, host_floor=configuration.host_full_token_capacity)
++    device = plan.device_token_capacity_per_owner
++    cpu = plan.host_token_capacity_per_owner
++    logging.getLogger(__name__).info(
++        'UlaCache TP4 C4 preflight rank=%d queries=%d writes=%d plan=%s bytes=%s',
++        parallel.attn_tp_rank, queries, writes, plan, geometry.breakdown(device, cpu))
++    return replace(configuration, device_full_token_capacity=device, host_full_token_capacity=cpu,
++        maximum_write_record_count=writes, maximum_padded_query_count=queries, allocation_plan=plan)
++
++
 +def install_native_paged_admission(configuration):
 +    from sglang.srt.model_executor.pool_configurator import DSV4PoolConfigurator
 +
 +    plan = configuration.allocation_plan
++    if getattr(configuration, 'profile_c4_capacity', False):
++        if (plan is not None or configuration.storage_owner_count != 4
++                or configuration.managed_compression_ratios != (4,)
++                or not configuration.reuse_attention_workspaces
++                or not configuration.maximum_prefill_record_count):
++            raise ValueError('C4 profiling requires the shared TP4 paged configuration')
++        _install_native_history_admission(DSV4PoolConfigurator, total_token_capacity=None,
++            validate_memory_budget=None, matches_target=lambda configurator: True,
++            profile=lambda native, available, page: profile_paged_c4(configuration, native, available, page))
++        return
 +    if plan is None:
 +        _install_native_history_admission(DSV4PoolConfigurator,
 +            total_token_capacity=lambda: _configured_owner_capacity(configuration,
@@ -11292,10 +12585,10 @@ index 0000000000000000000000000000000000000000..8dd4ac5801e20375f681105935af9752
 +    runpy.run_module('sglang.launch_server', run_name='__main__')
 diff --git a/python/sglang/srt/ulacache/native_paged_pool.py b/python/sglang/srt/ulacache/native_paged_pool.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..c7b2688e2461dcf34f9533fb9d0e43a87ad7639c
+index 0000000000000000000000000000000000000000..f3e6f9a92d42f8e793d0b5b7ab53b0aeff0485d6
 --- /dev/null
 +++ b/python/sglang/srt/ulacache/native_paged_pool.py
-@@ -0,0 +1,325 @@
+@@ -0,0 +1,435 @@
 +"""Bind native compressed MLA pools to independent paged cache handles."""
 +
 +from dataclasses import dataclass, replace
@@ -11326,6 +12619,70 @@ index 0000000000000000000000000000000000000000..c7b2688e2461dcf34f9533fb9d0e43a8
 +    distributed_indexer: bool = True
 +    prepare_in_parallel: bool = False
 +    reuse_attention_workspaces: bool = False
++    profile_c4_capacity: bool = False
++
++
++def validate_c4_owners(configuration, parallel, *, group_rank=None, speculative_algorithm=None):
++    if configuration.distributed_indexer:
++        raise ValueError('Managed C4 requires the native indexer')
++    if configuration.storage_owner_count == 1:
++        return  # Existing rank-local path is checked by resolve_native_record_owner_count.
++    if (configuration.storage_owner_count != 4 or parallel.tp_size != 4
++            or parallel.attn_tp_size != 4 or parallel.attn_dp_size != 1
++            or parallel.dp_size != 1 or parallel.attn_cp_size != 1
++            or parallel.attn_dcp_size != 1 or parallel.pp_size != 1
++            or type(group_rank) is not int or not 0 <= group_rank < 4 or group_rank != parallel.attn_tp_rank
++            or group_rank != parallel.tp_rank
++            or tuple(configuration.managed_compression_ratios) != (4,)
++            or not configuration.native_record_writes_replicated
++            or configuration.native_selections_replicated
++            or speculative_algorithm is not None):
++        raise ValueError('Shared C4 requires ordinary target-only attention TP4 and four striped owners')
++
++
++def publish_c4_replay(cache, active, padded, capacity):
++    """Publish on the replay stream, outside the captured model forward."""
++    if not 0 <= active <= padded <= capacity:
++        raise ValueError('C4 replay exceeds the padded owner workspace')
++    cache.active_query_count_tensor.fill_(active)
++
++
++def bind_c4_receiver(pool, configuration):
++    import os
++    from sglang.srt.runtime_context import get_disagg, get_memory, get_parallel
++    from ulacache.transfer.paged_c4 import PagedC4ReceiveWindow
++
++    disagg = get_disagg()
++    if disagg.disaggregation_mode == 'null':
++        return
++    if (disagg.disaggregation_mode != 'decode'
++            or configuration.storage_owner_count != 4
++            or disagg.disaggregation_transfer_backend != 'mooncake'
++            or disagg.disaggregation_decode_retraction_backup != 'recompute'
++            or disagg.disaggregation_decode_allocation_policy != 'early'
++            or disagg.disaggregation_decode_enable_radix_cache
++            or disagg.disaggregation_decode_host_receive_threshold != 1.0
++            or disagg.disaggregation_decode_enable_offload_kvcache
++            or disagg.disaggregation_enable_kv_checksum
++            or not get_memory().disable_radix_cache or get_memory().enable_unified_memory
++            or pool._unified_kv or pool.kv_layout.value != 'v4'
++            or pool.page_size != 256 or pool.index_pools.get(4) is None
++            or pool.kv_pools.get(128) is None or 128 not in pool.compression_ratios
++            or set(pool.compression_ratios).difference((0, 4, 128))
++            or len(pool.c4_kv_pool.kv_buffer) != tuple(pool.compression_ratios).count(4)):
++        raise ValueError('Paged C4 PD requires native V4 pools, early Mooncake TP4 and prefix recompute')
++    receive_tokens = int(os.environ['ULACACHE_C4_RECEIVE_TOKENS'])
++    if configuration.profile_c4_capacity:
++        from sglang.srt.mem_cache.pool_host.base import host_memory_budget_bytes
++
++        tier = pool.c4_kv_pool
++        requested = (receive_tokens // pool.page_size * tier.bytes_per_page_padded
++                     * len(tier.native_binding.model_layer_indices))
++        if requested > host_memory_budget_bytes(requested):
++            raise ValueError('C4 ingress exceeds the remaining HiCache host budget')
++    pool.pd_c4_window = pool.pd_receive_window = PagedC4ReceiveWindow(
++        pool.c4_kv_pool, get_parallel().attn_tp_rank, pool.full_size, receive_tokens)
++    pool._ulacache_recompute_on_retract = True
 +
 +
 +def create_native_paged_pool_class(configuration: NativePagedPoolConfiguration, selection_producer_layers,
@@ -11452,6 +12809,32 @@ index 0000000000000000000000000000000000000000..c7b2688e2461dcf34f9533fb9d0e43a8
 +            self.native_paged_tiers = {}
 +            self._creating_compressed_tiers = False
 +            super().__init__(*args, **kwargs)
++            if 4 in configuration.managed_compression_ratios:
++                if self.native_paged_tiers.get(4) is None:
++                    raise ValueError('Managed C4 requires a separate paged KV tier')
++                bind_c4_receiver(self, configuration)
++                if configuration.profile_c4_capacity:
++                    import logging
++                    tier = self.native_paged_tiers[4]
++                    inventory = tier.memory_cache.get_memory_inventory()
++                    logging.getLogger(__name__).info(
++                        'UlaCache C4 allocated rank=%d device_bytes=%d pinned_cache_bytes=%d '
++                        'gather_bytes=%d workspace_count=%d',
++                        get_parallel().attn_tp_rank, sum(tier.get_device_storage_inventory().values()),
++                        inventory['cpu_kv_bytes'], inventory['gpu_resident_attention_bytes'],
++                        inventory['resident_attention_workspace_count'])
++
++        def prepare_c4_graph_replay(self, active, padded):
++            if configuration.profile_c4_capacity:
++                publish_c4_replay(self.native_paged_tiers[4].memory_cache,
++                    active, padded, configuration.maximum_padded_query_count)
++
++        def get_contiguous_buf_infos(self):
++            native = super().get_contiguous_buf_infos()
++            window = getattr(self, 'pd_c4_window', None)
++            if window is not None:
++                return window.registration(native, self.c4_kv_pool.kv_buffer)
++            return native
 +
 +        def _init_compressed_pools(self, **kwargs):
 +            self._creating_compressed_tiers = True
@@ -11547,10 +12930,14 @@ index 0000000000000000000000000000000000000000..c7b2688e2461dcf34f9533fb9d0e43a8
 +                pool.cache_execution.register_full_pages(full_page_ids, prefer_device=prefer_device)
 +
 +        def release_native_full_pages(self, full_page_ids):
++            if hasattr(self, 'pd_c4_window'):
++                self.pd_c4_window.require_retired(full_page_ids)
 +            for pool in self.native_paged_tiers.values():
 +                pool.cache_execution.release_full_pages(full_page_ids)
 +
 +        def clear_native_full_records(self):
++            if hasattr(self, 'pd_c4_window'):
++                self.pd_c4_window.require_retired()
 +            for pool in self.native_paged_tiers.values():
 +                pool.cache_execution.clear_records()
 +
@@ -11558,6 +12945,8 @@ index 0000000000000000000000000000000000000000..c7b2688e2461dcf34f9533fb9d0e43a8
 +            raise NotImplementedError('Native paged relocation requires a logical-record move binding')
 +
 +        def close(self):
++            if hasattr(self, 'pd_c4_window'):
++                self.pd_c4_window.require_retired()
 +            for pool in self.native_paged_tiers.values():
 +                pool.memory_cache.close()
 +
@@ -11583,6 +12972,11 @@ index 0000000000000000000000000000000000000000..c7b2688e2461dcf34f9533fb9d0e43a8
 +            bounded = replace(configuration, storage_owner_count=owners,
 +                maximum_prefill_record_count=(configuration.maximum_prefill_record_count
 +                    or min(configuration.device_full_token_capacity, self.model_config.context_len)))
++            if configuration.profile_c4_capacity:
++                bounded = self._ulacache_paged_configuration
++                if (bounded is None or kwargs['max_running_requests'] > bounded.maximum_padded_query_count
++                        or kwargs['full_max_total_num_tokens'] != bounded.allocation_plan.usable_history_token_capacity(256)):
++                    raise ValueError('V4 allocation no longer matches the profiled TP4 plan')
 +            group = None
 +            if owners > 1:
 +                group = get_parallel().attn_tp_group.cpu_group
@@ -11594,8 +12988,11 @@ index 0000000000000000000000000000000000000000..c7b2688e2461dcf34f9533fb9d0e43a8
 +                        or use_dsv4_q8kv8_sparse_prefill(kernel.dsv4_prefill_backend)
 +                        or get_memory().enable_hisparse):
 +                    raise ValueError('Managed C4 requires FlashMLA BF16 sparse prefill and exclusive KV ownership')
-+                if owners != 1 or bounded.distributed_indexer:
-+                    raise ValueError('Managed C4 requires rank-local attention and the native indexer')
++                import torch.distributed as distributed
++                from sglang.srt.runtime_context import get_spec
++                validate_c4_owners(bounded, get_parallel(),
++                    group_rank=distributed.get_rank(group) if group is not None else None,
++                    speculative_algorithm=get_spec().speculative_algorithm)
 +                if 4 not in self.model_config.compress_ratios:
 +                    raise ValueError('This paged configuration requires C4 model layers')
 +                if bounded.maximum_selected_records != self.model_config.hf_text_config.index_topk:
@@ -11617,6 +13014,12 @@ index 0000000000000000000000000000000000000000..c7b2688e2461dcf34f9533fb9d0e43a8
 +                pool_class = create_native_owner_index_pool_class(pool_class,
 +                    index_configuration, cpu_group=group)
 +            kwargs['native_sparse_pool_class'] = pool_class
++            if bounded.profile_c4_capacity:
++                from sglang.srt.mem_cache.pool_host.base import host_memory_budget_scope
++
++                # Both FlowKVHostRecordPool and ingress book against the TP minimum.
++                with host_memory_budget_scope(bounded.allocation_plan.memory_budget.host_bytes):
++                    return original_build(self, **kwargs)
 +        return original_build(self, **kwargs)
 +
 +    kv_cache_configurator.KVCacheConfigurator._build_dsv4_kv_pool = build
@@ -13707,10 +15110,10 @@ index 0000000000000000000000000000000000000000..3ca5a68b7d6a5cdf65268fd2e2e19a4a
 +    return len(pages)
 diff --git a/python/sglang/srt/ulacache/pd_record_adapter.py b/python/sglang/srt/ulacache/pd_record_adapter.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..aa4c133056ccf0e378a54bcc80517ac66b451338
+index 0000000000000000000000000000000000000000..702ff58f6520d1672421c7a81a8e84dff6289fcd
 --- /dev/null
 +++ b/python/sglang/srt/ulacache/pd_record_adapter.py
-@@ -0,0 +1,386 @@
+@@ -0,0 +1,399 @@
 +"""Native PD shared-Index bindings and bounded DPA CPU record reception.
 +
 +Attention, quantization, Mooncake transport and the native deferred-release
@@ -13749,6 +15152,7 @@ index 0000000000000000000000000000000000000000..aa4c133056ccf0e378a54bcc80517ac6
 +        return
 +    if options.tp_size == 4:
 +        receiver = options.disaggregation_mode == "decode"
++        paged = configuration is not None and configuration.adapter == "paged"
 +        if receiver and options.disaggregation_decode_retraction_backup != "recompute":
 +            raise NotImplementedError("TP4 owner PD requires explicit prefill recompute on retract")
 +        if (options.attn_dp_size != 1 or options.dp_size != 1 or options.attn_cp_size != 1
@@ -13757,9 +15161,21 @@ index 0000000000000000000000000000000000000000..aa4c133056ccf0e378a54bcc80517ac6
 +                or any(item.startswith(("--speculative-", "--draft-", "--enable-mtp")) for item in rest)
 +                or environment.get("ULACACHE_NATIVE_PD_LINEAR_MTP")
 +                or (configuration is None and receiver)
-+                or (configuration is not None and (not receiver or configuration.adapter != "native_tp"
++                or (configuration is not None and (not receiver or configuration.adapter not in ("native_tp", "paged")
 +                    or configuration.framework_release != "v0.5.22"))):
-+            raise NotImplementedError("TP4 PD requires native P and target-only native_tp D")
++            raise NotImplementedError("TP4 PD requires native P and target-only native_tp or paged D")
++        if paged:
++            # V4 uses the native two-vector Mooncake wire format. Do not
++            # install the DSA-specific sender, Index compaction or receiver.
++            tokens = int(environment.get("ULACACHE_C4_RECEIVE_TOKENS", "0"))
++            if (tuple(configuration.pool.managed_compression_ratios) != (4,)
++                    or configuration.pool.storage_owner_count != 4
++                    or configuration.pool.distributed_indexer
++                    or tokens <= 0 or tokens % 256
++                    or environment.get("SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE") != "1"
++                    or "--disaggregation-decode-enable-radix-cache" in rest):
++                raise ValueError("Paged TP4 PD requires C4, a page256 window and deferred release")
++            return
 +        required = {
 +            "ULACACHE_PD_CACHE_KIND": "ulacache" if receiver else "native",
 +            "ULACACHE_PD_ATTENTION_MODE": "tp",
@@ -16082,7 +17498,7 @@ index 0000000000000000000000000000000000000000..0211afcdfa9d339e72dbc216a214e1da
 +    ModelRunner.forward = forward
 diff --git a/python/sglang/srt/ulacache/v0522_dpa.py b/python/sglang/srt/ulacache/v0522_dpa.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..db3f8f3cff0b402dae3d192853eed04e9bfa6643
+index 0000000000000000000000000000000000000000..3f3407ec87c4bd47416da857582dedce503bf1d6
 --- /dev/null
 +++ b/python/sglang/srt/ulacache/v0522_dpa.py
 @@ -0,0 +1,452 @@
@@ -16104,7 +17520,7 @@ index 0000000000000000000000000000000000000000..db3f8f3cff0b402dae3d192853eed04e
 +
 +FRAMEWORK_COMMIT = 'baa9befa381511cd4d56f83980951e5a45fffc6d'
 +PARENT_FILES = {'sglang.srt.mem_cache.memory_pool': 'ce1ea806071a289753675b5d5b56e3804c9658183817dfa7272dfb1899907c03',
-+ 'sglang.srt.mem_cache.kv_cache_configurator': '450810e8050ab37fdb2008fa1dffa83eee9269e01fdc3d6017113a5abd3b420d',
++ 'sglang.srt.mem_cache.kv_cache_configurator': '4aef912f60ccdb8c8676f92953af216629e765bd8542ff93c56aa12805de9886',
 + 'sglang.srt.mem_cache.allocator.paged': 'b5889350d3d2b7d67cf4b119f1a963743d467274c8d0fca05c5bffe64d2c96b2',
 + 'sglang.srt.model_executor.pool_configurator': 'f7f29aef4a5a78b0a2538be1fdbd5e22e8b85cbcdefc9dc9735a0da1f437ed36',
 + 'sglang.srt.runtime_context': '1b4e9cc6d9afa941d7d4619dab1f434a5b83072fe60f165008e68c3740e54aab',
@@ -17112,6 +18528,100 @@ index 0000000000000000000000000000000000000000..07ec188d709f09d5e40dcc3428a9e90a
 +        None, None, 0, logits.logical_columns,
 +        logits.compact_query_offsets, logits.compact_input_packs)
 +    return output
+diff --git a/test/registered/unit/disaggregation/test_disaggregation_wire.py b/test/registered/unit/disaggregation/test_disaggregation_wire.py
+index 5443bea7acf2bda39e7b2aded7ecfd65a40c7e17..f5bcaba25c232fa89cf1ceca83fb4d3a2c06f1a8 100644
+--- a/test/registered/unit/disaggregation/test_disaggregation_wire.py
++++ b/test/registered/unit/disaggregation/test_disaggregation_wire.py
+@@ -187,6 +187,7 @@ class TestDisaggregationWire(unittest.TestCase):
+                         manager.transfer_infos[room] = {req.mooncake_session_id: req}
+                         manager.decode_kv_args_table[req.mooncake_session_id] = (
+                             SimpleNamespace(
++                                requires_direct_kv=False,
+                                 requires_dcp_relayout=False,
+                                 dst_state_data_ptrs=[[0x2000], [0x4000]],
+                                 dst_state_item_lens=[
+diff --git a/test/registered/unit/disaggregation/test_mooncake_deferred_kv_release.py b/test/registered/unit/disaggregation/test_mooncake_deferred_kv_release.py
+index e39324a45d6564b24b5d8401b348df81549fa248..6be2a3258b03774bf34ca5b3b16269ddde59fcfe 100644
+--- a/test/registered/unit/disaggregation/test_mooncake_deferred_kv_release.py
++++ b/test/registered/unit/disaggregation/test_mooncake_deferred_kv_release.py
+@@ -169,7 +169,7 @@ class TestMooncakeAbortNotification(
+         for i in range(num_dsts):
+             session = f"decode-session-{i}"
+             manager.decode_kv_args_table[session] = MagicMock(
+-                requires_dcp_relayout=False
++                requires_dcp_relayout=False, requires_direct_kv=False
+             )
+             manager.transfer_infos[ROOM][(DECODE_IP, DECODE_PORT + i)] = TransferInfo(
+                 room=ROOM,
+diff --git a/test/registered/unit/disaggregation/test_mooncake_transfer_batching.py b/test/registered/unit/disaggregation/test_mooncake_transfer_batching.py
+index 3139f1cd8911fb3a5b690a46d496a2fddfe5856d..594eea87b68b806448c98ab28eb02e8d0b131917 100644
+--- a/test/registered/unit/disaggregation/test_mooncake_transfer_batching.py
++++ b/test/registered/unit/disaggregation/test_mooncake_transfer_batching.py
+@@ -467,11 +467,13 @@ class TestMooncakeEarlySend(unittest.TestCase):
+         peer = SimpleNamespace(
+             is_dummy=False,
+             mooncake_session_id="peer",
++            direct_kv_metadata=b"",
+             dst_device_kv_indices=None,
+             dst_kv_indices=[10],
+         )
+         registration = SimpleNamespace(
+             requires_dcp_relayout=False,
++            requires_direct_kv=False,
+             dst_kv_ptrs=[1000],
+             dst_kv_layer_ids=[0],
+             dst_kv_item_len=16,
+diff --git a/test/registered/unit/disaggregation/test_prefill_complete_integration.py b/test/registered/unit/disaggregation/test_prefill_complete_integration.py
+index 39a46c7b91a14f73b6ca32046dea76e1a5b6f705..853ee68f6329306789d51558879a90935ca6364f 100644
+--- a/test/registered/unit/disaggregation/test_prefill_complete_integration.py
++++ b/test/registered/unit/disaggregation/test_prefill_complete_integration.py
+@@ -722,7 +722,9 @@ class TestAllocationIntegration(CustomTestCase):
+         mgr.state_strides_validated = set()
+         mgr.enable_deferred_decode_kv_release = True
+         mgr.decode_kv_args_table = {
+-            "session": SimpleNamespace(requires_dcp_relayout=False, dst_aux_ptrs=[])
++            "session": SimpleNamespace(
++                requires_dcp_relayout=False, requires_direct_kv=False, dst_aux_ptrs=[]
++            )
+         }
+         mgr._get_dsa_cache_transfer_skip_flags = Mock(return_value=(False, False))
+         mgr.send_aux = Mock(return_value=0)
+@@ -730,6 +732,7 @@ class TestAllocationIntegration(CustomTestCase):
+             "session": SimpleNamespace(
+                 is_dummy=False,
+                 mooncake_session_id="session",
++                direct_kv_metadata=b"",
+                 dst_kv_indices=[],
+                 dst_device_kv_indices=None,
+                 endpoint="decode",
+@@ -803,7 +806,18 @@ class TestAllocationIntegration(CustomTestCase):
+         self.assertNotIn(1, self.decode.failure_records)
+ 
+     def test_receiver_retirement_waits_for_recompute_error_callback(self):
+-        receiver = self.receiver()
++        self._check_retirement_during_recompute_error(self.receiver())
++
++    def test_early_retirement_waits_for_recompute_error_callback(self):
++        override = get_context().override_server_args(
++            disaggregation_decode_allocation_policy="early"
++        )
++        override.install()
++        self.addCleanup(override.restore)
++        self.decode.defer_decode_allocation = False
++        self._check_retirement_during_recompute_error(self.receiver(policy="early"))
++
++    def _check_retirement_during_recompute_error(self, receiver):
+         error_started = threading.Event()
+         finish_error = threading.Event()
+         retirement_started = threading.Event()
+@@ -889,6 +903,7 @@ class TestAllocationIntegration(CustomTestCase):
+                     )
+                     queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
+                     queue.kv_manager = Mock()
++                    queue.token_to_kv_pool = SimpleNamespace(pd_c4_window=None)
+                     queue.req_to_metadata_buffer_idx_allocator = Mock()
+                     queue._transfer_page_indices = Mock(return_value=[0])
+                     queue.transfer_queue = SimpleNamespace(enable_staging=False)
 diff --git a/test/registered/unit/managers/test_load_snapshot_backends.py b/test/registered/unit/managers/test_load_snapshot_backends.py
 index 0b2bfbf1fd43c84c4ae960248c9bb3c69cfc5639..6776a5e6918ab21003a261ddc4a3a2186a19fa31 100644
 --- a/test/registered/unit/managers/test_load_snapshot_backends.py
@@ -17135,3 +18645,54 @@ index 0b2bfbf1fd43c84c4ae960248c9bb3c69cfc5639..6776a5e6918ab21003a261ddc4a3a218
              # The cumulative total_* counters round-trip like any other
              # core scalar.
              self.assertEqual(load.total_prefill_uncached_tokens, 1000)
+diff --git a/test/registered/unit/managers/test_priority_scheduling_disaggregation.py b/test/registered/unit/managers/test_priority_scheduling_disaggregation.py
+index 89616c7505848329d58aabaf42df1fc03752b2fd..8b38ea057670be96e491d486086e38e894dfe37f 100644
+--- a/test/registered/unit/managers/test_priority_scheduling_disaggregation.py
++++ b/test/registered/unit/managers/test_priority_scheduling_disaggregation.py
+@@ -500,7 +500,7 @@ class TestDecodePreallocQueuePriority(CustomTestCase):
+         bind_separate_buffer_capacity(queue.token_to_kv_pool_allocator)
+         queue.token_to_kv_pool_allocator.page_size = 1
+         queue.token_to_kv_pool_allocator.available_size.return_value = 1000
+-        queue.token_to_kv_pool = MagicMock()
++        queue.token_to_kv_pool = MagicMock(pd_c4_window=None)
+         queue.transfer_queue = SimpleNamespace(queue=[], enable_staging=False)
+         queue.kv_manager = SimpleNamespace(
+             kv_args=SimpleNamespace(state_types=[]),
+@@ -778,6 +778,7 @@ class TestCommonKVManagerPrefillRecompute(unittest.TestCase):
+         mgr._prefill_recompute_executor_lock = threading.Lock()
+         mgr._prefill_recompute_sessions = threading.local()
+         mgr.waiting_timeout = 300
++        mgr.request_status = {7: KVPoll.WaitingForInput}
+         mgr.failure_records = {}
+         mgr.failure_lock = threading.Lock()
+         # Only the attn-tp/attn-cp group leader on the first PP stage issues the
+@@ -867,6 +868,29 @@ class TestCommonKVManagerPrefillRecompute(unittest.TestCase):
+         mgr._prefill_recompute_executor.submit.assert_not_called()
+         self.assertIn(7, mgr.failure_records)
+ 
++    def test_queued_recompute_skips_terminal_or_retired_receiver(self):
++        mgr = self._new_manager()
++        session = mgr._prefill_recompute_sessions.session = MagicMock()
++        for owns, conclusion, status in (
++            (False, None, KVPoll.WaitingForInput),  # room already reused
++            (True, KVPoll.Failed, KVPoll.WaitingForInput),
++            (True, KVPoll.Success, KVPoll.WaitingForInput),
++            (True, None, KVPoll.Failed),
++            (True, None, KVPoll.Success),
++            (True, None, None),
++        ):
++            with self.subTest(owns=owns, conclusion=conclusion, status=status):
++                receiver = MagicMock(
++                    bootstrap_room=7,
++                    _owns_bootstrap_room=owns,
++                    conclude_state=conclusion,
++                )
++                mgr.request_status = {7: status} if status is not None else {}
++                mgr._run_prefill_recompute(receiver, "http://prefill", self._payload())
++                session.post.assert_not_called()
++                receiver.abort.assert_not_called()
++                self.assertEqual(mgr.failure_records, {})
++
+     def test_run_aborts_on_http_error(self):
+         mgr = self._new_manager()
+         session = MagicMock()

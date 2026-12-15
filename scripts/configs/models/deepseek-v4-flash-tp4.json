@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "framework_release": "v0.5.22",
+  "adapter": "paged",
+  "capacity": {
+    "device_token_capacity_per_owner": 256,
+    "host_token_capacity_per_owner": 256
+  },
+  "options": {
+    "managed_compression_ratios": [4],
+    "distributed_indexer": false,
+    "storage_owner_count": 4,
+    "native_record_writes_replicated": true,
+    "native_selections_replicated": false,
+    "profile_c4_capacity": true,
+    "reuse_attention_workspaces": true,
+    "maximum_padded_query_count": 16,
+    "maximum_write_record_count": 4096,
+    "maximum_prefill_record_count": 8192,
+    "maximum_selected_records": 512
+  }
+}

@@ -70,6 +70,10 @@ User slot `u` runs instances `u, u + users, u + 2 * users, ...` in that order
 and stays on attention-DP rank `u % attention_dp`. This preserves the paper's
 conversation assignment even when some users finish earlier than others.
 Outputs include per-request records, progress, and TTFT/TPOT/end-to-end summaries.
+The client timestamps each read before parsing SSE events. Events completed
+in one read share a single arrival time. TPOT requires at least two distinct
+token arrivals. Check `tpot_valid_requests` and `tpot_unobservable_requests`
+before comparing latency across runs.
 Use `max(32, 2 * users)` conversation instances for these paper release checks.
 The SHA256 above identifies the prepared 42-conversation paper trace, not the
 upstream dataset archive. A different selection must be reported separately.

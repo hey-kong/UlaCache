@@ -82,7 +82,11 @@ pending. The paper measurements above apply to the original configurations.
 
 ### DeepSeek-V4-Flash and GLM-5.2-FP8
 
-These experimental profiles use rank-local KV offload with one attention rank per
+For ordinary attention TP4 and a TP4 Prefill + TP4 Decode Mooncake deployment,
+see the [DeepSeek-V4-Flash paged TP4 guide](docs/v4-paged-tp4.md). This
+experimental path needs GPU and live PD validation.
+
+The following profiles use rank-local KV offload with one attention rank per
 data-parallel worker. Run one command at a time inside the patched v0.5.22
 environment. Point `--model-path` at the matching checkpoint if it is already
 available locally.

@@ -851,6 +851,9 @@ def owner_queue(srt, request):
             native_commit = functions(
                 srt / "disaggregation/decode.py",
                 "_commit_transfer_to_req",
+                transfer_room=functions(
+                    srt / "disaggregation/utils.py", "transfer_room"
+                ).transfer_room,
                 _is_fake_transfer=lambda _: False,
             )
             return native_commit._commit_transfer_to_req(self, request)

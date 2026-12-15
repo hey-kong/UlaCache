@@ -120,7 +120,12 @@ class StreamAccumulator:
             )
         self.final = event
         count = len(self.ids) - before
-        if count:
+        if count and self.observations and self.observations[-1]["seconds"] == elapsed:
+            # Several SSE frames can complete in one client read.
+            burst = self.observations[-1]
+            burst["tokens"] = len(self.ids)
+            burst["tokens_in_chunk"] += count
+        elif count:
             self.observations.append(
                 dict(seconds=elapsed, tokens=len(self.ids), tokens_in_chunk=count)
             )
@@ -137,7 +142,8 @@ class StreamAccumulator:
         return dict(
             ttft_seconds=times[0],
             last_token_seconds=times[-1],
-            tpot_seconds=span / (len(self.ids) - 1) if len(self.ids) > 1 else None,
+            # A single token-bearing read reveals no inter-token interval.
+            tpot_seconds=span / (len(self.ids) - 1) if len(times) > 1 else None,
             decode_arrival_span_seconds=span,
             observed_token_bursts=len(times),
             first_burst_tokens=self.observations[0]["tokens_in_chunk"],
@@ -201,9 +207,14 @@ def summarize(records, elapsed_seconds):
         value[name + "_mean_seconds"] = sum(values) / len(values) if values else None
         value[name + "_p50_seconds"] = percentile(values, 0.5)
         value[name + "_p95_seconds"] = percentile(values, 0.95)
-    denominator = sum(r["output_tokens"] - 1 for r in records if r["output_tokens"] > 1)
+    measured = [r for r in records if r.get("tpot_seconds") is not None]
+    value["tpot_valid_requests"] = len(measured)
+    value["tpot_unobservable_requests"] = sum(
+        r["output_tokens"] > 1 and r.get("tpot_seconds") is None for r in records
+    )
+    denominator = sum(r["output_tokens"] - 1 for r in measured)
     value["tpot_token_weighted_seconds"] = (
-        sum(r["decode_arrival_span_seconds"] for r in records if r["output_tokens"] > 1)
+        sum(r["decode_arrival_span_seconds"] for r in measured)
         / denominator
         if denominator
         else None
@@ -225,7 +236,7 @@ def summarize(records, elapsed_seconds):
 
 def valid_route(meta, plan, rank, *, allow_absent=False):
     dp, tp = plan.get("attention_dp"), plan.get("attention_tp")
-    if type(dp) is not int or type(tp) is not int or (dp, tp) not in ((1, 8), (8, 1)):
+    if type(dp) is not int or type(tp) is not int or (dp, tp) not in ((1, 4), (1, 8), (8, 1)):
         return False
     if type(rank) is not int or not 0 <= rank < dp:
         return False
@@ -272,39 +283,30 @@ async def generate(
     started = time.perf_counter()
     decoder = SSEDecoder()
     state = StreamAccumulator(output_mode=plan.get("stream_output_mode", "incremental"))
-    done = False
+
+    def consume(frames, arrival):
+        for data in frames:
+            if data == b"[DONE]":
+                return True
+            count = state.add(json.loads(data), arrival)
+            if count and count == len(state.ids) and on_first_token is not None:
+                on_first_token()
+        return False
+
     try:
         async with session.post(
             plan["url"].rstrip("/") + "/generate", json=payload
         ) as response:
             if response.status != 200:
                 raise RuntimeError((response.status, (await response.text())[:2000]))
+            arrival = 0.0
             async for chunk in response.content.iter_any():
-                for data in decoder.feed(chunk):
-                    if data == b"[DONE]":
-                        done = True
-                        break
-                    count = state.add(json.loads(data), time.perf_counter() - started)
-                    if (
-                        count
-                        and len(state.observations) == 1
-                        and on_first_token is not None
-                    ):
-                        on_first_token()
-                if done:
+                arrival = time.perf_counter() - started
+                if consume(decoder.feed(chunk), arrival):
                     break
-            if not done:
-                for data in decoder.finish():
-                    if data == b"[DONE]":
-                        done = True
-                        continue
-                    count = state.add(json.loads(data), time.perf_counter() - started)
-                    if (
-                        count
-                        and len(state.observations) == 1
-                        and on_first_token is not None
-                    ):
-                        on_first_token()
+            else:
+                # A final unterminated frame arrived with the last bytes.
+                consume(decoder.finish(), arrival)
         if state.final is None or len(state.ids) != budget:
             raise ValueError(
                 (
