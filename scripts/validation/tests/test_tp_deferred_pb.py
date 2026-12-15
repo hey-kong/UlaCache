@@ -146,7 +146,8 @@ using std::min;using std::max;
 #define __global__
 #define FLOW_RECORD_HOST_TIER 1
 #define FLOW_ZERO_SENTINEL 1
-constexpr int HASH=64;
+constexpr int HASH=64, MAX_QUERIES=32;
+#define FLOW_HISTORY_QUERIES MAX_QUERIES
 struct Dim{int x;};thread_local Dim threadIdx;Dim blockDim{64};
 std::atomic<bool> waiting{false},other_at_barrier{false};
 std::mutex m;std::condition_variable cv;int arrivals=0,generation=0;

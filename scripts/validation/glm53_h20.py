@@ -199,7 +199,8 @@ def compare(reference, candidate, *, atol, rtol, graph=True, prefill=None):
 
 
 def pd_publications(path, *, require_recompute=False):
-    """The native transport reuses a successful room after a retraction."""
+    """Group by original client room, checking fresh wire rooms across TP."""
+    wire_rooms = {}
     rooms = {}
     for rank in range(4):
         attempts = {}
@@ -228,6 +229,16 @@ def pd_publications(path, *, require_recompute=False):
                 raise ValueError("Unexpected PD publication or retraction order")
             attempts[room] = attempt, records
             key = str(room) if not attempt else f"{room}/recompute/{attempt}"
+            if "wire_room" in item:
+                wire = item["wire_room"]
+                if (
+                    type(wire) is not int
+                    or wire <= 0
+                    or (wire == room) != (attempt == 0)
+                    or wire_rooms.setdefault(wire, key) != key
+                ):
+                    raise ValueError("Invalid or reused TP4 transfer room")
+                key += f"/wire/{wire}"
             rooms.setdefault(key, {})[rank] = records
     if not rooms or any(
         len(r) != 4 or len(set(r.values())) != 1 for r in rooms.values()

@@ -60,6 +60,17 @@
 #error "FlowKV requires a compile-time KV row size"
 #endif
 constexpr int K = FLOW_TOPK, NT = 256, MAX_QUERIES = FLOW_MAX_QUERIES;
+// The grid and current rows use the graph width. Only real queries can pin
+// history. Without the private-prompt PD contract the full batch must fit.
+#ifndef FLOW_HISTORY_QUERIES
+#define FLOW_HISTORY_QUERIES FLOW_MAX_QUERIES
+#endif
+static_assert(FLOW_HISTORY_QUERIES > 0 && FLOW_HISTORY_QUERIES <= MAX_QUERIES);
+constexpr bool history_plan_fits(int batch, int capacity) {
+  const int bound = batch < FLOW_HISTORY_QUERIES ? batch : FLOW_HISTORY_QUERIES;
+  return batch >= 1 && batch <= MAX_QUERIES && capacity >= bound * K;
+}
+
 // Preserve existing hash geometry through1024; cap2048 shared keys/values at32KiB.
 constexpr int HASH = (MAX_QUERIES > 1024 ? 2 : 4) * MAX_QUERIES;
 static_assert(K >= NT && K % NT == 0);
@@ -114,7 +125,13 @@ __global__ void begin_global_step(
 #endif
     ) {
   const int t = threadIdx.x;
-  const int n = valid ? max(0, min(queries, read_int(valid, 0, valid_bytes))) : queries;
+  const int live = valid ? read_int(valid, 0, valid_bytes) : queries;
+  if constexpr (FLOW_HISTORY_QUERIES < MAX_QUERIES) {
+    // Replay reads the live device scalar. Never silently drop a real query
+    // or touch peer state if an invalid count bypasses host admission.
+    if (live < 0 || live > queries || live > FLOW_HISTORY_QUERIES) asm volatile("trap;");
+  }
+  const int n = max(0, min(queries, live));
   if (t == 0) {
     if constexpr (StepPublication) {
       // TP peers publish once after their preceding decode's writer tasks.
@@ -759,9 +776,9 @@ extern "C" int flowkv_global_plan(
     , int64_t* selected_ready = nullptr, const int64_t* host_group = nullptr
 #endif
     ) {
-  // The history union is at most batch*K rows. Current candidate rows use
-  // dedicated slots outside this arena. Hits are pinned before any eviction.
-  if (batch < 1 || batch > MAX_QUERIES || capacity < batch * K)
+  // begin_global_step enforces the active bound before lookup. The history
+  // union has at most active*K rows and current rows use separate slots.
+  if (!history_plan_fits(batch, capacity))
     return int(cudaErrorInvalidValue);
   if (!lookup_done) {
     const auto rc = cache_launch(

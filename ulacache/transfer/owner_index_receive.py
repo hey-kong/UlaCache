@@ -1,12 +1,22 @@
 """Owner KV and native target/draft Index staging under one receive lease."""
 
 from ulacache.transfer.index_pages import (
+    KEY_BYTES,
     PAGE_BYTES,
     PAGE_RECORDS,
+    SCALE_BYTES,
     plan_index_record_copies,
     validate_index_record_plan,
 )
 from ulacache.transfer.owner_receive_window import OwnerStripedRecordReceiveWindow
+
+
+def _index_plane_rows(rows, width, offset):
+    return (
+        rows // PAGE_RECORDS * (PAGE_BYTES // width)
+        + offset // width
+        + rows % PAGE_RECORDS
+    )
 
 
 class OwnerIndexRecordReceiveWindow(OwnerStripedRecordReceiveWindow):
@@ -120,11 +130,58 @@ class OwnerIndexRecordReceiveWindow(OwnerStripedRecordReceiveWindow):
                 group["destinations"][0].nbytes,
             )
 
+    def _target_record_indices(self, item):
+        if self.degree != 4:
+            return super()._target_record_indices(item)
+        # reserve() starts every page64 on owner zero, including the final
+        # partial page. Avoid a GPU nonzero and copying its indices to host.
+        stripe = slice(self.rank, None, self.degree)
+        return (
+            item["rows"][stripe] // self.degree,
+            item["source_rows"][stripe].contiguous(),
+        )
+
+    def _publish_registered_index(self, item, group):
+        """Scatter both page64 planes from mapped staging on the publication stream."""
+        from ulacache.transfer.kernels.receive_publication import (
+            publish_registered_sidecar,
+        )
+
+        dst, src = self._target_record_indices(item)
+        chunk = self.copy_scratch.shape[0]
+        for start in range(0, src.numel(), chunk):
+            source = src[start : start + chunk].to(dst.device)
+            target = dst[start : start + chunk]
+            for width, offset in (
+                (KEY_BYTES, 0),
+                (SCALE_BYTES, PAGE_RECORDS * KEY_BYTES),
+            ):
+                origin = _index_plane_rows(source, width, offset)
+                destination = _index_plane_rows(target, width, offset)
+                for layer, bank in enumerate(group["destinations"]):
+                    publish_registered_sidecar(
+                        origin,
+                        destination,
+                        group["storage"],
+                        layer,
+                        bank.view(-1, width),
+                    )
+
     def _publish_additional_banks(self, item):
         from ulacache.transfer.index_tensor_copy import publish_index_record_tensors
 
-        logical, received = item["rows"].cpu().tolist(), item["source_rows"].tolist()
         for group in self._index_banks.values():
+            if (
+                self.degree == group["degree"] == 4
+                and self._publication_layer_groups is not None
+                and hasattr(group["storage"], "ptrs")
+            ):
+                self._publish_registered_index(item, group)
+                continue
+            logical, received = (
+                item["rows"].cpu().tolist(),
+                item["source_rows"].tolist(),
+            )
             plan = plan_index_record_copies(
                 logical, received, degree=group["degree"], rank=group["rank"]
             )

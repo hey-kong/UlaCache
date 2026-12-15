@@ -6,6 +6,9 @@ the page mapping and queue protocol. GPU kernel execution, model correctness,
 real Mooncake RDMA and throughput still require hardware validation. Use the
 same checkpoint revision, backend, GPU type and flags across all comparisons.
 
+See the [two-model overlap protocol](tp4-overlap.md) for paired runs,
+worker logs and correctness checks.
+
 ## Run on eight H100s
 
 Follow the [repository installation instructions](../README.md) with a
@@ -30,8 +33,8 @@ to 31000 (P), 32000 (D), 8998 (bootstrap) and 30000 (router). Override
 The default client URL is http://127.0.0.1:30000. Pass `--url` to bench if needed.
 
 ```bash
-python scripts/v4_tp4.py prefill --gpus 0,1,2,3 --max-running-requests 16
-python scripts/v4_tp4.py receiver --gpus 4,5,6,7 --max-running-requests 16
+python scripts/v4_tp4.py prefill --gpus 0,1,2,3 --max-running-requests 256
+python scripts/v4_tp4.py receiver --gpus 4,5,6,7 --max-running-requests 256
 python scripts/v4_tp4.py router --request-timeout-secs 86400
 ```
 
@@ -56,7 +59,7 @@ python scripts/validation/v4_sharegpt.py dataset --sharegpt /path/to/ShareGPT.js
   --dataset load.jsonl --seed 0 --input 32768 --count 256
 python scripts/validation/v4_sharegpt.py bench --dataset load.jsonl \
   --input 32768 --output 8192 --count 256 --concurrency 256 \
-  --warmup 16 --report auto-16.json
+  --warmup 16 --report auto-256.json
 ```
 
 The client reuses the online experiment's SSE decoder, greedy generation,
@@ -87,11 +90,9 @@ completed requests. Check the counts before comparing latency across runs.
 
 The one warmup request generates 16 tokens outside the timed interval.
 The client then submits 256 concurrent requests, with 2,097,152 expected
-output tokens in total. Requests can queue. Start at 16 active requests per
-server as an unmeasured trial. Sweep 8, 16, 32 and 64, restarting the services
-and holding the workload fixed. Retain the fastest stable setting with
-correct IDs, sufficient HBM and host headroom, successful graph replay,
-no failed requests and acceptable retractions. Record actual tokens, elapsed
+output tokens in total. Keep both server limits and the Decode graph cap
+at 256 for the comparison. Requests can queue when the physical pools are
+full. Record actual tokens, elapsed
 time, retractions, queue and running counts, GPU high-water marks and both
 capacity log lines per D rank. Do not infer steady-state decode TPS from
 the end-to-end timing.
@@ -207,8 +208,10 @@ This is end-to-end throughput. Report standalone and PD separately.
 
 * All servers use ordinary attention TP4, DP/CP/DCP/PP/EP 1, no draft,
   Marlin MoE, FlashMLA, BF16 sparse prefill and native V4 FP8 pages of 256
-  full tokens. C4 Top-k must match the checkpoint (512). Radix reuse,
-  overlap scheduling and prefill graphs are disabled. D and standalone servers
+  full tokens. C4 Top-k must match the checkpoint (512). Radix reuse
+  and prefill graphs are disabled. P and D use scheduler overlap by default.
+  Pass `--disable-overlap-schedule` to both for the control. Standalone
+  roles retain serial scheduling. D and standalone servers
   use full decode graphs by default. `--eager` disables them.
 * Defaults are `--mem-fraction-static 0.85 --context-length 131072
   --chunked-prefill-size 4096 --input 32768 --output 8192`. The last two

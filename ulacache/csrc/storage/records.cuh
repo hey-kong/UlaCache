@@ -449,7 +449,9 @@ void flowkv_record_plan_native(
     , TensorView selected_ready, TensorView host_group
 #endif
     ) {
-  TVM_FFI_ICHECK(native.shape()[0] == idx.shape()[0] &&
+  // Check before the fused lookup touches hints, pins or per-query scratch.
+  TVM_FFI_ICHECK(history_plan_fits(idx.shape()[0], capacity) &&
+      native.shape()[0] == idx.shape()[0] &&
       native.shape()[1] == K && idx.shape()[1] == K &&
       native.dtype().bits == 32 && pool_rows == FLOW_RECORD_PEERS * FLOW_RECORD_SLOTS);
   auto stream = host::LaunchKernel::resolve_device(native.device());

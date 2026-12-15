@@ -10,6 +10,9 @@ import subprocess
 
 BASE = "baa9befa381511cd4d56f83980951e5a45fffc6d"
 ROOT = Path(__file__).resolve().parents[2]
+# Git tree of python/ after applying the bundled patch to BASE. A shallow
+# clone of the integrated branch may have neither the tag nor its parent.
+PATCHED_PYTHON_TREE = "70bee65da1d10a9dd711d7dd76efed42bdbf0e5f"
 
 
 def inspect_patch(root):
@@ -19,7 +22,16 @@ def inspect_patch(root):
         ["git", "rev-parse", "HEAD"], cwd=root, text=True
     ).strip()
     if head != BASE:
-        raise ValueError(f"Expected official SGLang v0.5.22 at {BASE}; found {head}")
+        bundled = root == ROOT.parent and (
+            subprocess.check_output(
+                ["git", "rev-parse", "HEAD:python"], cwd=root, text=True
+            ).strip()
+            == PATCHED_PYTHON_TREE
+        )
+        if not bundled:
+            raise ValueError(
+                f"Expected SGLang v0.5.22 at {BASE} or the bundled patched tree; found {head}"
+            )
 
     def possible(reverse=False):
         cmd = ["git", "apply", "--check"]
@@ -48,7 +60,7 @@ def inspect_patch(root):
     if not expected:
         raise ValueError("The patch contains no source identities")
     forward, reverse = possible(), possible(True)
-    if all(old for old, _ in expected) and forward.returncode == 0:
+    if head == BASE and all(old for old, _ in expected) and forward.returncode == 0:
         state = "ready_to_apply"
     elif all(new for _, new in expected) and reverse.returncode == 0:
         state = "already_patched"

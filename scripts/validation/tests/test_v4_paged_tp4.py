@@ -854,7 +854,7 @@ def test_profile_uses_limiting_rank_and_binds_native_history(srt, monkeypatch, h
     schedule = NS(
         chunked_prefill_size=8192,
         max_prefill_tokens=8192,
-        disable_overlap_schedule=True,
+        disable_overlap_schedule=hbm == 14,
     )
     monkeypatch.setitem(
         sys.modules,
@@ -862,7 +862,10 @@ def test_profile_uses_limiting_rank_and_binds_native_history(srt, monkeypatch, h
         NS(
             get_parallel=lambda: parallel,
             get_schedule=lambda: schedule,
-            get_exec=lambda: NS(graph=NS(cuda_graph_config=graph)),
+            get_exec=lambda: NS(
+                graph=NS(cuda_graph_config=graph),
+                overlap=NS(enable_two_batch_overlap=False),
+            ),
         ),
     )
     monkeypatch.setitem(

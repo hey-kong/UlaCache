@@ -174,8 +174,15 @@ def configure_pool(pool, services, *, step_publication=False):
             parallel_finish=memory.host_parallel_finish,
             parallel_victims=memory.host_parallel_victims,
         )
+    # Only private-prompt PD has a history bound below the capture width.
+    # Keep query metadata, current rows and all launch grids full-sized.
+    history_options = {}
+    if compact_plain and native.minimum_prompt_tokens:
+        pool._ulacache_history_queries = native.history_query_capacity
+        history_options["history_queries"] = native.history_query_capacity
     module = record_factory(
         topk=native.topk,
+        **history_options,
         max_queries=native.max_query_tokens,
         page_size=native.page_size,
         bytes_per_page=pool.bytes_per_page_padded,

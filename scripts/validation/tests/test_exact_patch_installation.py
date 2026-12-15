@@ -58,6 +58,34 @@ def test_a_partial_application_is_rejected(checkout):
         apply_patch.inspect_patch(repo)
 
 
+def test_committed_patch_is_accepted_only_in_the_pinned_bundle(checkout, monkeypatch):
+    repo, patch = checkout
+    git(repo, "apply", str(patch))
+    package = repo / "UlaCache"
+    (package / "patches").mkdir(parents=True)
+    (package / "patches/sglang.patch").write_bytes(patch.read_bytes())
+    (repo / "python").mkdir()
+    framework_file = repo / "python/framework.py"
+    framework_file.write_text("version = 1\n")
+    git(repo, "add", ".")
+    git(repo, "commit", "-qm", "Integrated framework")
+    tree = git(repo, "rev-parse", "HEAD:python").strip()
+    monkeypatch.setattr(apply_patch, "PATCHED_PYTHON_TREE", tree)
+    with pytest.raises(ValueError, match="Expected SGLang"):
+        apply_patch.inspect_patch(repo)  # External checkouts still require BASE.
+
+    monkeypatch.setattr(apply_patch, "ROOT", package)
+    assert apply_patch.inspect_patch(repo)["state"] == "already_patched"
+    git(repo, "apply", "--reverse", str(patch))
+    with pytest.raises(ValueError, match="partially applied"):
+        apply_patch.inspect_patch(repo)
+    git(repo, "apply", str(patch))
+    framework_file.write_text("version = 2\n")
+    git(repo, "commit", "-qam", "Different framework")
+    with pytest.raises(ValueError, match="Expected SGLang"):
+        apply_patch.inspect_patch(repo)
+
+
 def test_framework_validation_rejects_an_empty_or_unpatched_directory(tmp_path):
     from scripts.validation.check import ROOT, check_framework_imports
 

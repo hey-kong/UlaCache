@@ -13,6 +13,8 @@ import unittest
 
 SOURCE = Path(__file__).resolve().parents[3]
 ADAPTER_FILE = os.environ.get("UDCACHE_SGLANG_ADAPTER_FILE")
+if not ADAPTER_FILE and os.environ.get("HISPARSE_NATIVE_SOURCE_ROOT"):
+    ADAPTER_FILE = Path(os.environ["HISPARSE_NATIVE_SOURCE_ROOT"]) / "python/sglang/srt/mem_cache/flowkv_adapter.py"
 
 
 def isolated(code, blocked, *arguments):
@@ -126,7 +128,7 @@ else:
 """, DEVICE_AND_FRAMEWORK)
         self.check_process(process)
 
-    @unittest.skipUnless(ADAPTER_FILE, "optional UDCACHE_SGLANG_ADAPTER_FILE not provided")
+    @unittest.skipUnless(ADAPTER_FILE, "optional patched SGLang source not provided")
     def test_optional_sglang_adapter_abc_does_not_import_udcache(self):
         process = isolated("""
 import importlib.util
@@ -137,13 +139,16 @@ spec.loader.exec_module(module)
 assert module.FlowKVPackedMLAAdapter.__abstractmethods__
 assert module.FlowKVSharedIndexAdapter.__abstractmethods__
 assert module.is_flowkv_adapter(object()) is False
+# The v0.5.22 patch defines the geometry locally. Prefix gathering is the
+# first operation that needs the UlaCache transfer kernel.
+assert module.FlowKVPackedMLASpec.__module__ == module.__name__
 assert not any(name == 'ulacache' or name.startswith('ulacache.') for name in sys.modules)
 try:
-    module.FlowKVPackedMLASpec
+    module.FlowKVExtendHistory(None, None, None, ()).locations()
 except BlockedDependency as exc:
-    assert 'ulacache' in str(exc)
+    assert str(exc) == 'dependency boundary rejected ulacache'
 else:
-    raise AssertionError('enabled descriptor import should require UlaCache')
+    raise AssertionError('prefix gathering should require UlaCache')
 """, (*DEVICE_AND_FRAMEWORK, "ulacache"), str(Path(ADAPTER_FILE).resolve()))
         self.check_process(process)
 

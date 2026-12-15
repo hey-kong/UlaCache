@@ -192,3 +192,42 @@ def test_tp4_no_draft_two_rooms_and_unaligned_chunks(make_index_window, rank):
         window.pages.release(late, transport_quiesced=True)
     window.logical_pages_freed([4, 5])
     assert window.available_records == 640
+
+
+@pytest.mark.parametrize("rank", range(4))
+def test_tp4_registered_index_planes_match_portable_publication(
+    make_index_window, monkeypatch, rank
+):
+    """Run the mapped pointer path on CPU with the byte-copy primitive replaced."""
+    import sys
+
+    window, _ = make_index_window(rank, degree=4)
+    banks = [torch.full((4, PAGE_BYTES), 0xDB, dtype=torch.uint8) for _ in range(3)]
+    window.add_index_page_banks("target", banks)
+    group = window._index_banks["target"]
+    data = group["storage"].storage
+    data.random_(0, 255)
+    window.reserve(42, torch.tensor([8, 4, 10, 15, 7]), record_count=259)
+    item = window._pending[42]
+    target, source = window._target_record_indices(item)
+    owned = (item["rows"] % 4 == rank).nonzero().flatten()
+    assert torch.equal(target, item["rows"][owned] // 4)
+    assert source.is_contiguous() and torch.equal(source, item["source_rows"][owned])
+    window._publish_additional_banks(item)
+    expected = [bank.clone() for bank in banks]
+    for bank in banks:
+        bank.fill_(0xDB)
+
+    def copy(source, destination, storage, layer, bank):
+        blocks = storage.storage[layer].view(-1, bank.shape[-1])
+        bank.index_copy_(0, destination, blocks[source])
+
+    monkeypatch.setitem(
+        sys.modules,
+        "ulacache.transfer.kernels.receive_publication",
+        SimpleNamespace(publish_registered_sidecar=copy),
+    )
+    window._publication_layer_groups = object()
+    group["storage"].ptrs = object()
+    window._publish_additional_banks(item)
+    assert all(torch.equal(a, b) for a, b in zip(banks, expected))

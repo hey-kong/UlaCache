@@ -92,6 +92,9 @@ async def run(args, session, rows):
     elapsed = time.perf_counter() - start
     report = ONLINE["summarize"](records, elapsed)
     # PD cached_tokens includes prefill handoff and is not a C4 hit counter.
+    report["ttft_p90_seconds"] = ONLINE["percentile"](
+        [r["ttft_seconds"] for r in records], 0.90
+    )
     report.pop("prefix_cache")
     report.pop("acceptance")
     return dict(
