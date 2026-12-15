@@ -25,6 +25,7 @@ def flowkv_record_policy_module(
     local_eviction_policy="age_lru",
     compact_prefill=False,
     lru_histogram_blocks=None,
+    history_queries=None,
 ):
     segments = tuple(native_segment_bytes)
     if not segments or any(width <= 0 or width % 8 for width in segments):
@@ -68,6 +69,16 @@ def flowkv_record_policy_module(
         "FLOW_PDL": 1,
         "FLOW_C4_SKIP_EMPTY_SCAN": 1,
     }
+    if history_queries is not None:
+        if (
+            type(history_queries) is not int
+            or not 1 <= history_queries <= max_queries
+            or not (compact_prefill and host_tier and step_publication)
+            or peers != 4
+            or page_size != 64
+        ):
+            raise ValueError("Bounded history requires TP4 page64 owner Decode")
+        definitions["FLOW_HISTORY_QUERIES"] = history_queries
     if local_eviction_policy != "circular":
         # The existing native lookup always stamps hit epochs in this mode.
         # On overflow with misses, the preserved histogram/allocator selects

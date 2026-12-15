@@ -1,4 +1,4 @@
-"""Execute the pinned graph runner and scheduler fence with CPU stream doubles."""
+"""Check TP4 schedule fencing, compact history and graph replay."""
 
 from contextlib import nullcontext
 from types import SimpleNamespace as NS
@@ -12,8 +12,8 @@ from scripts.validation.tests.test_glm53_w4a8_tp4 import LAUNCH, REV
 from ulacache.storage.workspace import PlainPrefillLayout
 
 
-@pytest.mark.parametrize("model", ["glm", "v4"])
-def test_decode_war_covers_owner_writes_and_padded_replay(srt, model, monkeypatch):
+@pytest.mark.parametrize("model,limit", [("glm", None), ("glm", 20), ("v4", None)])
+def test_decode_war_covers_owner_writes_and_padded_replay(srt, model, limit, monkeypatch):
     from sglang.srt.ulacache.native_paged_pool import publish_c4_replay
 
     flags = NS(
@@ -37,6 +37,8 @@ def test_decode_war_covers_owner_writes_and_padded_replay(srt, model, monkeypatc
     if model == "glm":
         pool = SharedIndex()
         pool.flowkv_arena = NS(valid=active)
+        if limit is not None:
+            pool._ulacache_history_queries = limit
     else:
         pool = NS(active_query_count_tensor=active)
         pool.prepare_c4_graph_replay = lambda raw, padded: publish_c4_replay(
@@ -91,7 +93,10 @@ def test_decode_war_covers_owner_writes_and_padded_replay(srt, model, monkeypatc
         forward_stream=object(),
         model_worker=NS(last_shared_read_runner=runner.model_runner),
     )
-    for raw, padded in [(256, 256), (1, 4), (37, 40), (0, 4), (255, 256)]:
+    batches = [(256, 256), (1, 4), (37, 40), (0, 4), (255, 256)]
+    if limit is not None:
+        batches = [(limit, 256), (1, 256), (0, 256), (limit - 1, 256)]
+    for raw, padded in batches:
         runner.execute(
             NS(
                 forward_mode=mode,
@@ -206,14 +211,17 @@ def test_actual_glm_solver_accounts_for_history_and_ingress(srt, monkeypatch):
     native.cpu_slots = 65536
     native.cpu_ratio = 0
     native.calculate_pool_sizes_from_max_tokens = lambda tokens, page: tokens
-    for budget in (12 << 30, 18 << 30):
+    for gib, resident in ((12, 20), (18, 29), (24, 37), (30, 45), (40, 59)):
+        budget = gib << 30
         rows = native.calculate_pool_sizes(budget, 64) + 64
         assert rows % 256 == 0
         gpu = rows // 4 - native.cpu_slots
         assert native._cpu_pool_bytes(gpu, native.cpu_slots, 64) <= budget
         assert native._cpu_pool_bytes(gpu + 64, native.cpu_slots, 64) > budget
         actual = layout.with_pd_history(rows, 32768)
-        assert actual.history_slots == (rows // 32768) * 3 * 2048
+        assert rows // 32768 == actual.history_query_capacity == resident
+        assert actual.history_slots == resident * 3 * 2048 < 256 * 2048
+        assert actual.max_query_tokens == actual.resident_query_capacity == 256
         assert native._fixed_bytes(64, rows) >= actual.local_kv_buffer_bytes
 
 
@@ -270,3 +278,222 @@ def test_resolved_pd_scheduler_dispatch(srt, monkeypatch, role, overlap):
     sched.enable_overlap = not overlap
     with pytest.raises(RuntimeError, match="after argument resolution"):
         run(sched)
+
+
+def test_glm_dummy_warmup_and_live_batch_limit(srt, monkeypatch):
+    prepare = methods(
+        srt / "mem_cache/flowkv_plain_pool.py",
+        "FlowKVPlainTokenToKVPool",
+        "flowkv_prepare_batch",
+        is_cache_step=lambda mode: True,
+    )["flowkv_prepare_batch"]
+    valid = torch.tensor([20], dtype=torch.int32)
+    pool = NS(flowkv_arena=NS(valid=valid), _ulacache_history_queries=20)
+    dummy = NS(
+        forward_mode=None, out_cache_loc=torch.empty(256), _ulacache_dummy_decode=True
+    )
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    prepare(pool, dummy)
+    assert valid.item() == 0
+    # Capture must never record a constant fill into the replay graph.
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    valid.fill_(7)
+    prepare(pool, dummy)
+    assert valid.item() == 7
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    for live in (20, 1, 0, 19):
+        prepare(pool, NS(forward_mode=None, out_cache_loc=torch.empty(live)))
+        assert valid.item() == live
+    with pytest.raises(ValueError, match="exceed history capacity"):
+        prepare(pool, NS(forward_mode=None, out_cache_loc=torch.empty(21)))
+    assert valid.item() == 19
+    del pool._ulacache_history_queries
+    prepare(pool, NS(forward_mode=None, out_cache_loc=torch.empty(256)))
+    assert valid.item() == 256
+
+
+def _glm_record_options():
+    return dict(
+        topk=2048,
+        max_queries=256,
+        page_size=64,
+        bytes_per_page=64 * 656,
+        peers=4,
+        slots_per_rank=20 * 32768 // 4,
+        row_bytes=656,
+        native_segment_bytes=(656,),
+        step_publication=True,
+        host_tier=True,
+        compact_prefill=True,
+        local_eviction_policy="age_lru",
+    )
+
+
+def test_native_planner_history_check_and_jit_specialization(monkeypatch):
+    """Compile the actual host predicate with the flags for each launch."""
+    from pathlib import Path
+    import shutil
+    import subprocess
+    from ulacache.eviction.kernels import local_lru
+
+    cc = shutil.which("c++")
+    if not cc:
+        pytest.skip("A C++ compiler is required")
+    common = (
+        Path(__file__).resolve().parents[3] / "ulacache/csrc/cache/common.cuh"
+    ).read_text()
+    begin = common.index("#ifndef FLOW_HISTORY_QUERIES")
+    check = common[begin : common.index("\n}", begin) + 2]
+    monkeypatch.setattr(local_lru, "load_jit", lambda *args, **kwargs: kwargs)
+    build = local_lru.flowkv_record_policy_module.__wrapped__
+    for limit in (None, 1, 20, 29, 37, 45, 59, 256):
+        jit = build(**_glm_record_options(), history_queries=limit)
+        flags = [
+            arg
+            for arg in jit["extra_cuda_cflags"]
+            if arg.startswith(
+                ("-DFLOW_TOPK=", "-DFLOW_MAX_QUERIES=", "-DFLOW_HISTORY_QUERIES=")
+            )
+        ]
+        assert dict(jit["cuda_wrappers"])["allocate"] == "sglang::flowkv_plan<true>"
+        assert (
+            dict(jit["cuda_wrappers"])["plan_native"]
+            == "sglang::flowkv_record_plan_native"
+        )
+        bound = limit or 256
+        code = f"""
+constexpr int MAX_QUERIES = FLOW_MAX_QUERIES, K = FLOW_TOPK;
+{check}
+static_assert(history_plan_fits(256, {bound} * 3 * K));
+static_assert(history_plan_fits(256, {bound} * K));
+static_assert(!history_plan_fits(256, {bound} * K - 1));
+static_assert(history_plan_fits(1, K));
+static_assert(!history_plan_fits(1, K - 1));
+static_assert(!history_plan_fits(0, 256 * K));
+static_assert(!history_plan_fits(257, 257 * K));
+"""
+        subprocess.run(
+            [cc, "-std=c++17", "-fsyntax-only", "-xc++", *flags, "-"],
+            input=code,
+            text=True,
+            check=True,
+        )
+    for invalid in (0, 257):
+        with pytest.raises(ValueError, match="Bounded history"):
+            build(**_glm_record_options(), history_queries=invalid)
+    with pytest.raises(ValueError, match="Bounded history"):
+        build(**dict(_glm_record_options(), peers=8), history_queries=20)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="SM90 CUDA Graph required")
+@pytest.mark.parametrize("route", ["plan_native", "allocate"])
+def test_glm_bs256_graph_with_twenty_history_queries(route):
+    """Exercise the real JIT allocator in isolation, without RDMA or a model."""
+    if torch.cuda.get_device_capability()[0] < 9:
+        pytest.skip("PDL requires SM90+")
+    from sglang.kernels.jit.utils import load_jit
+    from ulacache.cache.attention_buffers import FlowKVC4Arena
+    from ulacache.compiler import configure_compiler
+    from ulacache.eviction.kernels.local_lru import flowkv_record_policy_module
+
+    configure_compiler(load_jit)
+    options = _glm_record_options()
+    layout = PlainPrefillLayout(
+        layers=1,
+        groups=1,
+        max_batch=256,
+        pool_rows=64,
+        row_bytes=656,
+        disaggregation_mode="decode",
+        topk=2048,
+        max_query_tokens=256,
+        history_slots=256 * 3 * 2048,
+        page_size=64,
+        native_segment_bytes=(656,),
+        layer_anchors=(0,),
+        max_staging_tokens=2048,
+        prefill_window_rows=4096,
+    ).with_pd_history(20 * 32768, 32768)
+    module = flowkv_record_policy_module(
+        **options, history_queries=layout.history_query_capacity
+    )
+    arena = FlowKVC4Arena(
+        layout,
+        device=torch.device("cuda"),
+        bytes_per_page=options["bytes_per_page"],
+        layer_groups=layout.layer_groups,
+    )
+    arena._module = module
+    group = arena.groups[0]
+    current = torch.zeros(256, device="cuda", dtype=torch.int32)
+    native = torch.empty_like(group.remap)
+    indices = torch.empty_like(native)
+    ready = torch.zeros(1, device="cuda", dtype=torch.int64)
+    # The isolated planner has no peer miss consumers.
+    no_peers = torch.empty(0, device="cuda", dtype=torch.int64)
+    assert no_peers.data_ptr() == 0
+    query = torch.arange(256, device="cuda", dtype=torch.int32)
+    args = (
+        arena.step,
+        arena.active,
+        arena.current_keys,
+        arena.current_values,
+        group.tags,
+        group.pins,
+        group.hints,
+        group.remap,
+        group.pull_rows,
+        group.pull_slots,
+        group.pull_counts,
+        group.histogram,
+        group.cursors,
+        group.totals,
+        group.errors,
+        layout.capacity,
+        layout.pool_rows,
+    )
+
+    def step():
+        arena.begin(current, arena.valid)
+        if route == "plan_native":
+            module.plan_native(native, indices, 0, *args, ready, no_peers)
+        else:
+            # Simulate a fused lookup with K distinct misses per live query.
+            group.pull_rows.copy_(native)
+            group.pull_counts.copy_((query < arena.active).int() * layout.topk)
+            group.totals[:1].copy_(arena.active * layout.topk)
+            module.allocate(indices, *args)
+
+    # Warmup and capture contain no live requests.
+    native.zero_()
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        step()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            step()
+    torch.cuda.current_stream().wait_stream(stream)
+    start = 256
+    for live in (0, 20, 1, 0, 19, 20, 20):
+        # Even padding contains valid-looking IDs. Consecutive disjoint
+        # ranges fill history and force an eviction on the last replay.
+        native.fill_(1)
+        count = live * layout.topk
+        native[:live].copy_(
+            torch.arange(start, start + count, device="cuda", dtype=torch.int32).view(
+                live, layout.topk
+            )
+        )
+        expected = native[:live]
+        if route == "plan_native":
+            expected = expected % 4 * options["slots_per_rank"] + expected // 4
+        arena.valid.fill_(live)
+        graph.replay()
+        assert arena.active.item() == live and not group.errors.item()
+        assert group.totals[0].item() == count
+        assert not group.pull_counts[live:].any().item()
+        assert (group.tags[group.hints[expected].long()] == expected).all().item()
+        if route == "plan_native":
+            assert (group.remap[live:] == -1).all().item()
+        start += count

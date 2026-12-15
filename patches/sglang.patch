@@ -4987,10 +4987,10 @@ index 0000000000000000000000000000000000000000..62eaf391dd26d1a5a97d99721581e712
 +        super().__init__(storage, cpu_group, ipc_manager_factory=IPCManager)
 diff --git a/python/sglang/srt/mem_cache/flowkv_plain_pool.py b/python/sglang/srt/mem_cache/flowkv_plain_pool.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..dcde6180d866bdd6f58d0b212450b91c42152a17
+index 0000000000000000000000000000000000000000..d20c0780e4e8050dc445c2a5d10194b091d837d5
 --- /dev/null
 +++ b/python/sglang/srt/mem_cache/flowkv_plain_pool.py
-@@ -0,0 +1,355 @@
+@@ -0,0 +1,364 @@
 +# SPDX-License-Identifier: Apache-2.0
 +"""Complete native MLA records with native, unmodified shared Index outputs."""
 +
@@ -5077,7 +5077,16 @@ index 0000000000000000000000000000000000000000..dcde6180d866bdd6f58d0b212450b91c
 +        # or borrow DP-only global-token buffers in an ordinary TP process.
 +        if torch.cuda.is_current_stream_capturing():
 +            return
-+        self.flowkv_arena.valid.fill_(batch.out_cache_loc.numel())
++        live = batch.out_cache_loc.numel()
++        limit = getattr(self, "_ulacache_history_queries", None)
++        if limit is not None:
++            # Autotuning and graph warmup use a full synthetic batch. Keep
++            # its shape for capture but publish no history or current rows.
++            if getattr(batch, "_ulacache_dummy_decode", False):
++                live = 0
++            elif live > limit:
++                raise ValueError(f"Active Decode queries {live} exceed history capacity {limit}")
++        self.flowkv_arena.valid.fill_(live)
 +
 +    def flowkv_before_layer_prepare(self, layer_id, batch):
 +        layer = layer_id - self.start_layer
@@ -6154,8 +6163,21 @@ index 4efd2fda8a011cd9be75b5ba0fa0f064a5c0aff9..92fe9a09b0dd02d65f28daa1154b4072
      if is_deepseek_v4(kvc.model_config.hf_config) and kvc.is_hybrid_swa:
          return DSV4PoolConfigurator(kvc)
      if kvc.is_hybrid_swa:
+diff --git a/python/sglang/srt/model_executor/runner/base_runner.py b/python/sglang/srt/model_executor/runner/base_runner.py
+index 89674e457beb80e3d0b50f475dfe3be46e477618..7b087c66d0cac517ff188b75a9f3edf9f2b9a392 100644
+--- a/python/sglang/srt/model_executor/runner/base_runner.py
++++ b/python/sglang/srt/model_executor/runner/base_runner.py
+@@ -713,6 +713,8 @@ class BaseRunner(ABC):
+             mr.lora_manager.prepare_lora_batch(forward_batch)
+ 
+         forward_batch = mr.prepare_dummy_forward_batch(forward_batch)
++        if getattr(mr.token_to_kv_pool, "_ulacache_history_queries", None) is not None:
++            forward_batch._ulacache_dummy_decode = True
+         mr.attn_backend.init_forward_metadata(forward_batch)
+         if get_exec().features.enable_encoder_swa_bounded_replay:
+             mr.token_to_kv_pool.request_window.initialize_dummy_history()
 diff --git a/python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py b/python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py
-index 321379c5a44308e3fe9c141d1aa3a034788dd07a..d549c9090ab2855280d0ee776a42464df6dee672 100644
+index 321379c5a44308e3fe9c141d1aa3a034788dd07a..020c15af6f750813f64e7a2dbc7bf68329a53453 100644
 --- a/python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py
 +++ b/python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py
 @@ -119,6 +119,8 @@ from sglang.srt.utils.profile_utils import (
@@ -6181,7 +6203,7 @@ index 321379c5a44308e3fe9c141d1aa3a034788dd07a..d549c9090ab2855280d0ee776a42464d
          declared = attn_backend.shared_read_ends(forward_mode)
          if (
              declared is SharedReadEnds.IN_REPLAY
-@@ -1112,6 +1121,15 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
+@@ -1112,6 +1121,19 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
          if buffers.ngram_embedding_info is not None:
              forward_batch.ngram_embedding_info = buffers.ngram_embedding_info.slice(bs)
  
@@ -6189,6 +6211,10 @@ index 321379c5a44308e3fe9c141d1aa3a034788dd07a..d549c9090ab2855280d0ee776a42464d
 +        from sglang.srt.mem_cache.native_sparse_cache_adapter import NativeSparseCacheAdapter
 +
 +        pool = self.model_runner.token_to_kv_pool
++        # Only the synthetic batch is reused by the warmup forwards. Real
++        # execute() publishes the unpadded active count before graph replay.
++        if getattr(pool, "_ulacache_history_queries", None) is not None:
++            forward_batch._ulacache_dummy_decode = True
 +        native = pool.native_sparse_cache_adapter
 +        if native is not None:
 +            native.prepare_cache_forward(forward_batch)
@@ -6197,7 +6223,7 @@ index 321379c5a44308e3fe9c141d1aa3a034788dd07a..d549c9090ab2855280d0ee776a42464d
          return forward_batch, attn_backend, pp_proxy_tensors
  
      def capture(self) -> None:
-@@ -1266,6 +1284,13 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
+@@ -1266,6 +1288,13 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
              attn_backend.init_forward_metadata_out_graph(forward_batch, in_capture=True)
  
              def run_once():
@@ -6211,7 +6237,7 @@ index 321379c5a44308e3fe9c141d1aa3a034788dd07a..d549c9090ab2855280d0ee776a42464d
                  # Graph-recordable metadata-prep hook. The unified memory pool
                  # records ZERO translate nodes here: all its read/write translates
                  # run eagerly in `init_forward_metadata_out_graph` (replay-prep), so
-@@ -1600,6 +1625,9 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
+@@ -1600,6 +1629,9 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
          forward_batch: ForwardBatch,
          pp_proxy_tensors: Optional[PPProxyTensors] = None,
      ) -> Union[LogitsProcessorOutput, PPProxyTensors]:
@@ -6221,7 +6247,7 @@ index 321379c5a44308e3fe9c141d1aa3a034788dd07a..d549c9090ab2855280d0ee776a42464d
          timer_ctx = device_timer_ctx(
              self.model_runner.device_timer, forward_batch.forward_mode.name.lower()
          )
-@@ -1608,6 +1636,10 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
+@@ -1608,6 +1640,10 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
          )
          with timer_ctx, self.backend.replay_session():
              self.load_batch(forward_batch, pp_proxy_tensors)
