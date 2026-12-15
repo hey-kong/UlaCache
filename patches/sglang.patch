@@ -1148,7 +1148,7 @@ index d6621f79959f6fdf10d0f122633ce0284001fc06..56ff6b7992374a38d926dfb8a2f3f535
          # Pool is being torn down; drop held entries without per-request release.
          self._deferred_releases.clear()
 diff --git a/python/sglang/srt/disaggregation/mooncake/conn.py b/python/sglang/srt/disaggregation/mooncake/conn.py
-index 04714abf249ee3f03d97f888bd1c7eb890a8acad..0df7aafa75284652af1ed8908789f37332d5faf1 100644
+index 04714abf249ee3f03d97f888bd1c7eb890a8acad..ff4599cfac1b503c1bd3c8594ef1ad182fe92292 100644
 --- a/python/sglang/srt/disaggregation/mooncake/conn.py
 +++ b/python/sglang/srt/disaggregation/mooncake/conn.py
 @@ -7,7 +7,8 @@ import os
@@ -1451,7 +1451,15 @@ index 04714abf249ee3f03d97f888bd1c7eb890a8acad..0df7aafa75284652af1ed8908789f373
                  room=bootstrap_room,
                  prefill_kv_indices=kv_indices,
                  index_slice=index_slice,
-@@ -3151,7 +3246,27 @@ class MooncakeKVSender(MooncakeFailureExceptionMixin, CommonKVSender):
+@@ -3145,13 +3240,41 @@ class MooncakeFailureExceptionMixin:
+ 
+ 
+ class MooncakeKVSender(MooncakeFailureExceptionMixin, CommonKVSender):
++    _room_rejection = "Sender no longer owns the bootstrap room"
++
+     def __init__(
+         self,
+         mgr: MooncakeKVManager,
          bootstrap_addr: str,
          bootstrap_room: int,
          req_has_disagg_prefill_dp_rank: bool = False,
@@ -1461,14 +1469,20 @@ index 04714abf249ee3f03d97f888bd1c7eb890a8acad..0df7aafa75284652af1ed8908789f373
 +        if mgr._early_sender_rooms is not None:
 +            with mgr._sender_lock:
 +                _, marker, attempt = (request_id or "").rpartition("-c4-")
-+                if marker and mgr._cancelled_c4_attempts.get(
++                cancelled = marker and mgr._cancelled_c4_attempts.get(
 +                    (bootstrap_room, attempt), 0
-+                ) > time.monotonic():
-+                    # Join the normal TP failure vote without opening, clearing
-+                    # or consuming the failure reason of a reused room.
++                ) > time.monotonic()
++                if cancelled or bootstrap_room in mgr._early_sender_rooms:
++                    # Success can precede sender cleanup. Reject only this
++                    # contender through the normal TP poll, without touching
++                    # the owner's status, destination or failure record.
 +                    self.kv_mgr = mgr
 +                    self.bootstrap_room = bootstrap_room
 +                    self._owns_bootstrap_room = False
++                    self._room_rejection = (
++                        "Cancelled C4 recompute" if cancelled else "Duplicate Prefill sender"
++                    )
++                    self.trace_ctx = None
 +                    self.conclude_state = KVPoll.Failed
 +                    return
 +                mgr._early_sender_rooms.add(bootstrap_room)
@@ -1479,14 +1493,19 @@ index 04714abf249ee3f03d97f888bd1c7eb890a8acad..0df7aafa75284652af1ed8908789f373
          super().__init__(
              mgr,
              bootstrap_addr,
-@@ -3161,6 +3276,56 @@ class MooncakeKVSender(MooncakeFailureExceptionMixin, CommonKVSender):
+@@ -3161,6 +3284,61 @@ class MooncakeKVSender(MooncakeFailureExceptionMixin, CommonKVSender):
          self.init_time = time.time()
          self._init_trace_ctx()
  
 +    def failure_exception(self):
 +        if self.kv_mgr._early_sender_rooms is not None and not self._owns_bootstrap_room:
-+            raise KVTransferError(self.bootstrap_room, "Cancelled C4 recompute")
++            raise KVTransferError(self.bootstrap_room, self._room_rejection)
 +        super().failure_exception()
++
++    def pop_decode_prefix_len(self) -> int:
++        if not self._owns_bootstrap_room:
++            raise KVTransferError(self.bootstrap_room, self._room_rejection)
++        return super().pop_decode_prefix_len()
 +
 +    def clear(self) -> None:
 +        if self.kv_mgr._early_sender_rooms is not None and not self._owns_bootstrap_room:
@@ -1536,7 +1555,16 @@ index 04714abf249ee3f03d97f888bd1c7eb890a8acad..0df7aafa75284652af1ed8908789f373
      @mooncake_trace_func(MooncakeRequestStage.MOONCAKE_SEND)
      def send(
          self,
-@@ -3248,6 +3413,8 @@ class MooncakeKVSender(MooncakeFailureExceptionMixin, CommonKVSender):
+@@ -3168,6 +3346,8 @@ class MooncakeKVSender(MooncakeFailureExceptionMixin, CommonKVSender):
+         state_indices: Optional[List] = None,
+         num_kv_tokens: Optional[int] = None,
+     ):
++        if getattr(self, "_owns_bootstrap_room", True) is False:
++            raise KVTransferError(self.bootstrap_room, self._room_rejection)
+         kv_indices, index_slice, is_last_chunk, should_skip = (
+             self._prepare_send_indices(kv_indices, state_indices)
+         )
+@@ -3248,6 +3428,8 @@ class MooncakeKVSender(MooncakeFailureExceptionMixin, CommonKVSender):
          self.trace_ctx.trace_req_start()
  
      def abort(self):
@@ -1545,7 +1573,7 @@ index 04714abf249ee3f03d97f888bd1c7eb890a8acad..0df7aafa75284652af1ed8908789f373
          super().abort()
          self.trace_ctx.abort(abort_info={"reason": "Aborted"})
          self.trace_ctx.trace_req_finish()
-@@ -3299,6 +3466,11 @@ class MooncakeKVReceiver(MooncakeFailureExceptionMixin, CommonKVReceiver):
+@@ -3299,6 +3481,11 @@ class MooncakeKVReceiver(MooncakeFailureExceptionMixin, CommonKVReceiver):
              )
              dst_tp_rank = str(tp_rank).encode("ascii")
              dst_attn_tp_size = str(self.kv_mgr.attn_tp_size).encode("ascii")
@@ -1557,7 +1585,7 @@ index 04714abf249ee3f03d97f888bd1c7eb890a8acad..0df7aafa75284652af1ed8908789f373
              dst_kv_item_len = str(kv_item_len).encode("ascii")
              dst_dcp_size = str(self.kv_mgr.dcp_size).encode("ascii")
              dst_dcp_rank = str(self.kv_mgr.dcp_rank).encode("ascii")
-@@ -3365,6 +3537,7 @@ class MooncakeKVReceiver(MooncakeFailureExceptionMixin, CommonKVReceiver):
+@@ -3365,6 +3552,7 @@ class MooncakeKVReceiver(MooncakeFailureExceptionMixin, CommonKVReceiver):
          state_indices: Optional[List] = None,
          decode_prefix_len: Optional[int] = None,
          device_kv_indices: Optional[npt.NDArray[np.int32]] = None,
@@ -1565,7 +1593,7 @@ index 04714abf249ee3f03d97f888bd1c7eb890a8acad..0df7aafa75284652af1ed8908789f373
      ):
          if self.bootstrap_infos is None:
              self.kv_mgr.record_failure(
-@@ -3408,6 +3581,7 @@ class MooncakeKVReceiver(MooncakeFailureExceptionMixin, CommonKVReceiver):
+@@ -3408,6 +3596,7 @@ class MooncakeKVReceiver(MooncakeFailureExceptionMixin, CommonKVReceiver):
                                  if not is_dummy and device_kv_indices is not None
                                  else b""
                              ),
@@ -3485,7 +3513,7 @@ index 7830129f0839afa07bc62f854e1849683f6a37bb..00c0e7ee8799012903f3460433af1b07
      token_usage: float = 0.0
      gen_throughput: float = 0.0
 diff --git a/python/sglang/srt/managers/scheduler.py b/python/sglang/srt/managers/scheduler.py
-index 79efa0bacc63b49c08540af6bcc644576e1b12a0..21d58a223cb54acde7b32b674af95f9bd374b2f0 100644
+index 79efa0bacc63b49c08540af6bcc644576e1b12a0..b69a482defd050d8b7da9f9c00ea8a9243cbedb6 100644
 --- a/python/sglang/srt/managers/scheduler.py
 +++ b/python/sglang/srt/managers/scheduler.py
 @@ -91,6 +91,7 @@ from sglang.srt.disaggregation.kv_events import uses_dynamo_format
@@ -3529,6 +3557,16 @@ index 79efa0bacc63b49c08540af6bcc644576e1b12a0..21d58a223cb54acde7b32b674af95f9b
  
          self.chunked_req = None
          self._pending_chunked_abort_req = None
+@@ -5209,6 +5215,9 @@ class Scheduler(
+                 idle &= len(self.disagg_decode_prealloc_queue.queue) == 0
+                 idle &= len(self.disagg_decode_prealloc_queue.retracted_queue) == 0
+                 idle &= len(self.disagg_decode_transfer_queue.queue) == 0
++                # A cancelled transfer leaves the queue before its request row
++                # and KV pages are safe to recycle, even on a paused engine.
++                idle = idle and not self.disagg_decode_transfer_queue.has_pending_deferred_releases()
+                 if self.decode_offload_manager is not None:
+                     idle &= len(self.decode_offload_manager.ongoing_offload) == 0
+ 
 diff --git a/python/sglang/srt/managers/scheduler_components/invariant_checker.py b/python/sglang/srt/managers/scheduler_components/invariant_checker.py
 index e1fd4233c6c58c6f7cd15c44f2a9347f78bc7ec9..7b9a4a9a737bf058b2242a16093219612ae7d461 100644
 --- a/python/sglang/srt/managers/scheduler_components/invariant_checker.py

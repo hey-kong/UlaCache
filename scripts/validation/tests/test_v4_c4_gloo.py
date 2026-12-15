@@ -134,6 +134,7 @@ def _worker(rank, root, rendezvous):
             assert good.req.output_ids == [42] and writer.call_count == 4
             assert window.available_records == 256 and indices.free.call_count == 2
         _check_drain_retries(rank, queue, decode)
+        _check_deferred_flush(rank, queue, decode)
         _check_congested_retries(rank, queue, decode)
         _check_early_rebootstrap(rank, queue, decode)
     finally:
@@ -265,6 +266,92 @@ def _check_drain_retries(rank, queue, decode):
             indices.free.assert_called_once_with(0)
             receiver.clear.assert_called_once()
             window.require_retired()
+
+
+def _check_deferred_flush(rank, queue, decode):
+    """The transfer queue can be empty while its deferred releases own pages."""
+    from sglang.srt.managers.scheduler import Scheduler, DisaggregationMode
+    from sglang.srt.mem_cache.allocator.swa import (
+        BaseSWAKVPool,
+        SWATokenToKVPoolAllocator,
+    )
+    from scripts.validation.tests.test_v4_paged_tp4 import make_window, request
+
+    scheduler = Scheduler.__new__(Scheduler)
+    scheduler.disaggregation_mode = DisaggregationMode.DECODE
+    scheduler.disagg_decode_prealloc_queue = NS(queue=[], retracted_queue=[])
+    scheduler.disagg_decode_transfer_queue = queue
+    scheduler.waiting_queue = []
+    scheduler.running_batch = NS(reqs=[], is_empty=lambda: True)
+    scheduler.last_batch = scheduler.chunked_req = scheduler.decode_offload_manager = (
+        None
+    )
+    scheduler.enable_overlap = scheduler.enable_hisparse = False
+    scheduler.enable_hierarchical_cache = scheduler.enable_lmcache = False
+    scheduler.dllm_manager = NS(any_staging_reqs=lambda: False)
+    scheduler._pp_microbatches_drained = lambda: True
+    scheduler.tree_cache = Mock()
+    scheduler.grammar_manager = Mock(grammar_queue=[])
+    scheduler.metrics_reporter = Mock()
+    scheduler.draft_worker = None
+    rows = scheduler.req_to_token_pool = decode.DecodeReqToTokenPool(
+        2, 256, "cpu", False, 0
+    )
+    cache = Mock(
+        spec=BaseSWAKVPool, swa_req_ring_size=None, full_kv_pool=None, swa_kv_pool=None
+    )
+    pools = scheduler.token_to_kv_pool_allocator = SWATokenToKVPoolAllocator(
+        768, 768, 256, torch.uint8, "cpu", cache, False
+    )
+    swa = pools.swa_attn_allocator
+    window = make_window(rank, pages=1, writer=Mock())
+    room = 47
+    entry = request(room)
+    entry.req.kv = NS(holds_kv=False)
+    assert rows.alloc([entry.req]) == [1]
+    entry.req.kv.holds_kv = True
+    full = pools.full_attn_allocator.alloc(256)
+    pools.set_full_to_swa_mapping(full, swa.alloc(256))
+    entry.metadata_buffer_index = 0
+    entry.c4_window = window
+    window.reserve(entry, np.array([1], np.int32), 256)
+    _, manager = _control_peers(rank)
+    generation = manager.register_deferred_abort_room(room)
+    entry.kv_receiver.kv_mgr = manager
+    entry.kv_receiver.bootstrap_infos = [object()]
+    queue.metadata_buffers.bootstrap_room[0, 0] = room
+    queue._defer_release(entry)
+    if rank != 3:
+        manager.note_abort_ack(room, rank, generation)
+
+    def release(req, *args, **kwargs):
+        window.require_retired()
+        rows.free(req)
+        pools.free(full)
+
+    with patch.object(decode, "release_kv_cache", side_effect=release) as free:
+        queue.resolve_deferred_releases()
+        assert not queue.queue and queue.has_pending_deferred_releases()
+        for paused in (False, True):
+            scheduler._engine_paused = paused
+            assert scheduler.is_fully_idle(for_health_check=True)
+            assert not scheduler.is_fully_idle(ignore_waiting=paused)
+            assert not scheduler.flush_cache(empty_cache=False)
+            scheduler.tree_cache.reset.assert_not_called()
+            assert rows.free_slots == [2] and swa.free_pages.tolist() == [2, 3]
+            assert window.available_records == 0
+        free.assert_not_called()
+        if rank == 3:
+            manager.note_abort_ack(room, rank, generation)
+        queue.resolve_deferred_releases()
+        queue.resolve_deferred_releases()
+        free.assert_called_once()
+        assert sorted(rows.free_slots) == [1, 2]
+        assert sorted(swa.free_pages.tolist()) == [1, 2, 3]
+        assert scheduler.is_fully_idle()
+        assert scheduler.flush_cache(empty_cache=False)
+        scheduler.tree_cache.reset.assert_called_once()
+        assert rows.free_slots == [1, 2] and swa.free_pages.tolist() == [1, 2, 3]
 
 
 def _check_congested_retries(rank, queue, decode):
@@ -866,7 +953,7 @@ def _check_success_rebootstrap(
         assert room in window.pending and room in prefill.transfer_infos
         return args[0]
 
-    def intake(payload, tokens):
+    def intake(payload, tokens, *, duplicate=False):
         req = request(payload["bootstrap_room"]).req
         req.rid = payload["rid"]
         req.bootstrap_host = "127.0.0.1"
@@ -879,9 +966,45 @@ def _check_success_rebootstrap(
         req.return_routed_experts = False
         req.time_stats.compute_and_observe_kv_transfer_metrics.return_value = {}
         bootstrap.add(req, 1)
+        if duplicate:
+            req.kv = NS(holds_kv=False, holds_mamba=False)
+            assert bootstrap.pop_bootstrapped() == []
+            assert isinstance(req.finished_reason, pf.FINISH_ABORT)
+            assert req.metadata_buffer_index == -1 and not bootstrap.queue
+            return req
         assert bootstrap.pop_bootstrapped() == [req]
         assert not bootstrap.queue
         return req
+
+    def reject_duplicate(source):
+        room = source.bootstrap_room
+        owner = source.disagg_kv_sender
+        status = owner.poll()
+        peers = prefill.transfer_infos.get(room)
+        # A rejection must not consume room-scoped state from the owner.
+        prefill.req_to_decode_prefix_len[room] = 256
+        prefill.failure_records[room] = "owner reason"
+        allocations = indices.alloc.call_count
+        contender = intake(
+            dict(rid="duplicate", bootstrap_room=room), 32768, duplicate=True
+        )
+        rejected = contender.disagg_kv_sender
+        assert not rejected._owns_bootstrap_room
+        assert rejected.poll() == KVPoll.Failed
+        assert rejected.poll_pp_consensus() == KVPoll.Failed
+        assert indices.alloc.call_count == allocations
+        rejected.abort()
+        rejected.clear()
+        rejected.clear_after_terminal_abort()
+        with pytest.raises(conn.KVTransferError, match="Duplicate"):
+            rejected.pop_decode_prefix_len()
+        with pytest.raises(conn.KVTransferError, match="Duplicate"):
+            rejected.send(np.arange(128, dtype=np.int32))
+        assert owner.poll() == prefill.request_status[room] == status
+        assert room in prefill._early_sender_rooms
+        assert prefill.transfer_infos.get(room) is peers
+        assert prefill.req_to_decode_prefix_len.pop(room) == 256
+        assert prefill.failure_records.pop(room) == "owner reason"
 
     def transfer(source, req):
         work = SimpleQueue()
@@ -928,6 +1051,13 @@ def _check_success_rebootstrap(
             ),
         ),
     ):
+        scheduler.metrics_reporter.enable_metrics = False
+        scheduler.clear_pending_chunk_send = Mock()
+        scheduler.handle_bootstrap_failure = lambda req: (
+            pf.SchedulerDisaggregationPrefillMixin.handle_bootstrap_failure(
+                scheduler, req
+            )
+        )
         for origin, order in enumerate(("before", "metadata", "http", "rank3"), 101):
             req = request(origin).req
             req.bootstrap_host, req.bootstrap_port = "127.0.0.1", 8998
@@ -936,7 +1066,14 @@ def _check_success_rebootstrap(
             req.to_finish = None
             source = intake(publish(req, False), len(req.origin_input_ids))
             assert source.bootstrap_room == origin
+            if order == "before":
+                with patch.object(pf, "get_parallel", return_value=NS(tp_rank=rank)):
+                    reject_duplicate(source)
             transfer(source, req)
+            if order == "before":
+                with patch.object(pf, "get_parallel", return_value=NS(tp_rank=rank)):
+                    reject_duplicate(source)  # Success, but the sender is still live.
+                assert prefill.send_kvcache.call_count == 1
             assert req.output_ids == [42]
             # Replay the last emitted token twice, first without and then
             # with another committed output in the prefix.
