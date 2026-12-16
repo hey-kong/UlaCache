@@ -821,6 +821,8 @@ def test_profile_uses_limiting_rank_and_binds_native_history(srt, monkeypatch, h
         context_len = 131072
         indexer_bytes_per_token = 132
         bytes_per_swa_token = 65536
+        num_layers_total = 43
+        ring_sizes = {4: 8, 128: 128}
         disaggregation_mode = "decode"
 
         def __init__(self, builder):
@@ -829,7 +831,7 @@ def test_profile_uses_limiting_rank_and_binds_native_history(srt, monkeypatch, h
         def num_layers(self, ratio):
             return 21
 
-        def _get_paged_kv_bytes_per_token(self, ratio):
+        def _get_paged_kv_bytes_per_token(self, ratio=0):
             return PAGE_BYTES / 64
 
         def _compressed_bytes_per_full_token(self, ratio):
