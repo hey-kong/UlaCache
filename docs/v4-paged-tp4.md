@@ -231,6 +231,9 @@ This is end-to-end throughput. Report standalone and PD separately.
   `--hbm-budget-gib` (per rank) and `--host-budget-gib` (all four pinned
   pools including ingress) can lower these limits. Check locked-memory
   limits and leave space for P, the router and other host processes.
+* Leave `--swa-full-tokens-ratio` unset for paged TP4. The model default
+  of `0.1` allows SGLang to size SWA from the request cap. An explicit
+  ratio, even `0.1`, selects ratio sizing and fails the C4 preflight.
 * The planner accounts for native Index, C128, SWA and compressor state,
   C4 payload, metadata and scratch. The per-rank `--graph-reserve-gib 2`
   and `--communication-reserve-gib 1` are estimates. Calibrate against
@@ -336,6 +339,7 @@ This is end-to-end throughput. Report standalone and PD separately.
 export HISPARSE_NATIVE_SOURCE_ROOT="$SG"
 python scripts/validation/apply_patch.py --check --sglang-root "$SG"
 python scripts/validation/check.py --sglang-root "$SG"
+python -m pytest -q scripts/validation/tests/test_v4_swa.py
 python -m pytest -q scripts/validation/tests/test_v4_paged_tp4.py scripts/validation/tests/test_v4_sharegpt.py scripts/validation/tests/test_v4_results.py
 python -m pytest -q scripts/validation/tests/test_v4_c4_gloo.py scripts/validation/tests/test_artifact_streaming_transport.py
 python -m pytest -q

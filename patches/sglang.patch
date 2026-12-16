@@ -185,6 +185,22 @@ index 38ddd24ca18cd8587145e7f0f402b775bdaf0f41..05d4b6ce6758e65664fbe5162ce6df82
      validate_hisparse_feature_combos(server_args)
  
      enable_spec = (
+diff --git a/python/sglang/srt/arg_groups/kv_cache_hook.py b/python/sglang/srt/arg_groups/kv_cache_hook.py
+index e20817a4e3e776666b76d2a8ba3232a4932eaeaa..46dfd03cf31cc19ef4bf0d08905e9480d401bbcf 100644
+--- a/python/sglang/srt/arg_groups/kv_cache_hook.py
++++ b/python/sglang/srt/arg_groups/kv_cache_hook.py
+@@ -415,2 +415,6 @@ def handle_cache_compatibility(server_args: Any) -> None:
+     if cfg._swa_full_tokens_ratio_explicitly_set is None:
++        # The resolving view already includes model defaults (e.g. V4's 0.1).
++        # Only an operator-supplied ratio opts out of request-cap sizing.
++        raw = getattr(server_args, "_raw_input", None) or {}
++        ratio = raw.get("swa_full_tokens_ratio", server_args.swa_full_tokens_ratio)
+         declare_resolution(
+@@ -418,3 +422,3 @@ def handle_cache_compatibility(server_args: Any) -> None:
+             "_handle_cache_compatibility",
+-            _swa_full_tokens_ratio_explicitly_set=cfg.swa_full_tokens_ratio is not None,
++            _swa_full_tokens_ratio_explicitly_set=ratio is not None,
+         )
 diff --git a/python/sglang/srt/arg_groups/memory_hook.py b/python/sglang/srt/arg_groups/memory_hook.py
 index 73f32960d0431a86fa19672febb25bfb01acbc12..a3eeab2c5b47bec7a4dc38647add97d820e9b04e 100644
 --- a/python/sglang/srt/arg_groups/memory_hook.py
@@ -10735,10 +10751,10 @@ index 0000000000000000000000000000000000000000..fcb0f0479bb11186edca3b0cceb572d6
 +    return _owner_binding
 diff --git a/python/sglang/srt/ulacache/native_cache_admission.py b/python/sglang/srt/ulacache/native_cache_admission.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..96ff1c8004858b48fd86b6c98e0ed1fd48bcecba
+index 0000000000000000000000000000000000000000..a38ffa032a2588c8817bf7ba53324515495bcb15
 --- /dev/null
 +++ b/python/sglang/srt/ulacache/native_cache_admission.py
-@@ -0,0 +1,266 @@
+@@ -0,0 +1,273 @@
 +"""Bind one logical history namespace to the original native pool sizing APIs."""
 +
 +
@@ -10869,6 +10885,12 @@ index 0000000000000000000000000000000000000000..96ff1c8004858b48fd86b6c98e0ed1fd
 +    receive_tokens = setting('RECEIVE_TOKENS', 0) if native.disaggregation_mode == 'decode' else 0
 +    if native.disaggregation_mode == 'decode' and not receive_tokens:
 +        raise ValueError('Decode requires an explicit C4 receive window')
++    # The capped SWA charge includes one C4 state ring per logical page.
++    # Physical padding adds one SWA KV page, but CompressStatePool adds a
++    # ring AND a sentinel row, rounded up to a multiple of the C4 ratio.
++    swa_page_bytes = page_size * native.num_layers_total * native._get_paged_kv_bytes_per_token()
++    ring = native.ring_sizes[4]
++    state_row_bytes = (page_size * native.bytes_per_swa_token - swa_page_bytes) / ring
 +    geometry = C4Capacity(
 +        requests=requests, context=native.context_len, queries=queries,
 +        topk=configuration.maximum_selected_records, writes=writes,
@@ -10877,7 +10899,8 @@ index 0000000000000000000000000000000000000000..96ff1c8004858b48fd86b6c98e0ed1fd
 +        index_bytes_per_row=native.indexer_bytes_per_token,
 +        c128_bytes_per_token=native.num_layers(128) * native._compressed_bytes_per_full_token(128),
 +        swa_and_state_bytes=math.ceil(native._get_swa_fixed_bytes()
-+            + native._get_c128_state_fixed_bytes(requests) + 256 * native.bytes_per_swa_token),
++            + native._get_c128_state_fixed_bytes(requests)
++            + swa_page_bytes + align(ring + 1, 4) * state_row_bytes),
 +        receive_tokens=receive_tokens,
 +        graph_bytes=setting('GRAPH_BYTES', 2 << 30) if capture else 0,
 +        communication_bytes=setting('COMMUNICATION_BYTES', 1 << 30))

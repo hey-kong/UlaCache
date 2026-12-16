@@ -102,7 +102,9 @@ class C4Capacity:
             scratch_pages += self.writes // ROWS + 1
         # Include native physical-page padding, full-to-SWA map, allocator,
         # req_to_token, IPC descriptors, counters, frames and alignment slack.
-        native_tokens = full + PAGE * 128
+        # SGLang gets the usable history (one owner-striped page reserved).
+        # Each native pool adds one logical page of *its own* compressed rows.
+        native_tokens = full - PAGE
         tables = (
             16 * full
             + 8 * (self.requests + 1) * (self.context + PAGE)
@@ -112,8 +114,10 @@ class C4Capacity:
         )
         return dict(
             c4_gpu=banks * (device // PAGE) * self.page_bytes,
-            index_keys=ceil(native_tokens * banks * self.index_bytes_per_row / RATIO),
-            c128=ceil(native_tokens * self.c128_bytes_per_token),
+            index_keys=ceil(
+                (native_tokens // RATIO + PAGE) * banks * self.index_bytes_per_row
+            ),
+            c128=ceil((native_tokens + PAGE * 128) * self.c128_bytes_per_token),
             swa_and_state=self.swa_and_state_bytes,
             metadata=tables + directory + rings,
             workspace=lookup
