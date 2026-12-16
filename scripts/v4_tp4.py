@@ -56,8 +56,18 @@ def parse(argv=None):
         type=float,
         help="Cap pinned cache and ingress across four owners",
     )
-    parser.add_argument("--graph-reserve-gib", type=float, default=2)
-    parser.add_argument("--communication-reserve-gib", type=float, default=1)
+    parser.add_argument(
+        "--graph-reserve-gib",
+        type=float,
+        default=2,
+        help="Expected additional CUDA Graph GiB per GPU within SGLang runtime slack (default 2, ignored in eager mode)",
+    )
+    parser.add_argument(
+        "--communication-reserve-gib",
+        type=float,
+        default=1,
+        help="Expected additional communication GiB per GPU within SGLang runtime slack (default 1)",
+    )
     parser.add_argument("--dry-run", action="store_true")
     return parser.parse_args(argv)
 

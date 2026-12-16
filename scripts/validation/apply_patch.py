@@ -12,7 +12,7 @@ BASE = "baa9befa381511cd4d56f83980951e5a45fffc6d"
 ROOT = Path(__file__).resolve().parents[2]
 # Git tree of python/ after applying the bundled patch to BASE. A shallow
 # clone of the integrated branch may have neither the tag nor its parent.
-PATCHED_PYTHON_TREE = "21281b02962dcd5b009bce92b2b357dab494ff4e"
+PATCHED_PYTHON_TREE = "ebdd3707a97690b3d2de7c60bd816b5c5a0678b8"
 
 
 def inspect_patch(root):

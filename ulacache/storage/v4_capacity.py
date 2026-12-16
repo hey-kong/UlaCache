@@ -39,6 +39,7 @@ class C4Capacity:
     receive_tokens: int
     graph_bytes: int
     communication_bytes: int
+    runtime_slack_bytes: int
 
     def __post_init__(self):
         if (
@@ -59,6 +60,13 @@ class C4Capacity:
             or min(self.graph_bytes, self.communication_bytes, self.receive_tokens) < 0
         ):
             raise ValueError("Invalid V4 TP4 capacity geometry")
+        if self.graph_bytes + self.communication_bytes > self.runtime_slack_bytes:
+            raise ValueError(
+                f"C4 runtime estimates (graph={self.graph_bytes}, "
+                f"communication={self.communication_bytes}) exceed SGLang "
+                f"runtime slack ({self.runtime_slack_bytes} bytes) outside "
+                "--mem-fraction-static"
+            )
         if self.receive_tokens and (
             self.receive_tokens % PAGE or self.receive_tokens < self.context
         ):
@@ -76,8 +84,19 @@ class C4Capacity:
         # The reserved full page stripes over all four owners.
         return align((self.exported * OWNERS + ROWS // OWNERS) * RATIO)
 
+    def runtime_breakdown(self):
+        """Estimates for future allocations within SGLang's existing slack."""
+        return dict(
+            slack=self.runtime_slack_bytes,
+            graph=self.graph_bytes,
+            communication=self.communication_bytes,
+            remaining=self.runtime_slack_bytes
+            - self.graph_bytes
+            - self.communication_bytes,
+        )
+
     def breakdown(self, device, host):
-        """Count each physical allocation once, in bytes per D rank."""
+        """Static device and pinned host allocations only, in bytes per rank."""
         gpu, cpu = device // RATIO, host // RATIO
         full = (device + host) * OWNERS
         banks, q, k = self.layers, self.queries, self.topk
@@ -123,8 +142,6 @@ class C4Capacity:
             workspace=lookup
             + scratch_pages * self.page_bytes
             + shared_host_workspace_bytes(union, banks, gpu),
-            graph=self.graph_bytes,
-            communication=self.communication_bytes,
             c4_host=banks * (host // PAGE) * self.page_bytes,
             receive_host=banks * (self.receive_tokens // PAGE) * self.page_bytes,
         )

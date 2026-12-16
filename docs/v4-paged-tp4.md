@@ -97,6 +97,46 @@ time, retractions, queue and running counts, GPU high-water marks and both
 capacity log lines per D rank. Do not infer steady-state decode TPS from
 the end-to-end timing.
 
+## Per-rank HBM validation
+
+Use the [overlap protocol](tp4-overlap.md) with `MODEL=v4 MODE=on CASE=paper`.
+Run on eight dedicated H100s. Keep the same GPU assignment, memory fraction,
+256-request limits and 32K/8K workload across baselines. Save P and D logs.
+Each `UlaCache V4 pool` line reports PyTorch live bytes after initialization
+and the net change across pool construction (`pool_delta_bytes`). That delta
+excludes resident weights and non-PyTorch allocations. The C4 inventory is
+part of the pool, so do not add it to the delta.
+
+Start the protocol's `nvidia-smi` sampler before either server. Keep the
+raw CSV through the last response and record GPU UUIDs and physical limits.
+Use the same host clock for the CSV, server logs and benchmark. After the
+run, use the following function for each observed interval. Pass start and
+end in the CSV timestamp format, for example `YYYY/MM/DD HH:MM:SS.mmm`.
+
+```bash
+nvidia-smi --query-gpu=index,uuid,memory.total --format=csv > "$RUN/gpus.csv"
+phase_peaks() {
+  awk -F',[ ]*' -v phase="$1" -v start="$2" -v stop="$3" '
+    $1 >= start && $1 <= stop && $3 ~ /^[0-9]+$/ {
+      if ($3 > peak[$2]) peak[$2]=$3
+    }
+    END {
+      for (i=0; i<8; ++i) {
+        if (!(i in peak)) exit 1
+        print phase, (i<4 ? "P" : "D"), i%4, peak[i], "MiB"
+      }
+    }' "$RUN/hbm.csv"
+}
+```
+
+Use the capture begin/end messages for the D graph interval. Use the
+Mooncake transfer logs or a transport trace for PD and the running batch
+logs for sustained Decode. Transfer and Decode may overlap. Run
+`phase_peaks capture "$CAPTURE_START" "$CAPTURE_END"` and repeat with
+the PD and Decode time ranges. Archive the sampled peaks with the final
+`UlaCache PD cumulative` allocator peaks and graph counters. Sampling can
+miss short spikes. Mark intervals with missing evidence as unverified.
+
 ## Manual capacity sweep
 
 Keep the original automatic policy as a control. For the 64-request
@@ -234,14 +274,26 @@ This is end-to-end throughput. Report standalone and PD separately.
 * Leave `--swa-full-tokens-ratio` unset for paged TP4. The model default
   of `0.1` allows SGLang to size SWA from the request cap. An explicit
   ratio, even `0.1`, selects ratio sizing and fails the C4 preflight.
-* The planner accounts for native Index, C128, SWA and compressor state,
-  C4 payload, metadata and scratch. The per-rank `--graph-reserve-gib 2`
-  and `--communication-reserve-gib 1` are estimates. Calibrate against
-  actual peak HBM during capture, transfer and sustained service.
-  Inspect `UlaCache TP4 C4 preflight` for planned usage and
-  `UlaCache C4 allocated` for the C4 cache inventory. Lower concurrency
-  if the minimum working set fails. Automatic sizing maximizes logical
-  history up to the request table limit, then maximizes device residency.
+* SGLang measures free HBM before loading weights and again before pool
+  allocation. At `--mem-fraction-static 0.85` its runtime slack is 15% of
+  the first measurement. The second measurement already reflects resident
+  weights and buffers. SGLang subtracts the slack once to get
+  `available_bytes`. Leave `--hbm-budget-gib` unset for the comparison.
+  The C4 planner uses this static budget for C4 KV, Index keys, C128, SWA,
+  compressor state, metadata and static workspaces. Automatic sizing maximizes
+  logical history up to the request table limit, then device residency.
+* `--graph-reserve-gib 2` and `--communication-reserve-gib 1` estimate
+  additional per-rank runtime allocations. Eager mode counts zero graph bytes.
+  Preflight rejects a sum above the smallest SGLang slack across TP ranks.
+  The remainder must cover activations and other runtime peaks. Changing
+  either estimate within that limit leaves static capacity unchanged.
+  For example, 75 GiB free before loading and 43.25 GiB afterwards yield
+  32 GiB for static caches and 11.25 GiB for runtime, including the 3 GiB
+  estimate. This is an arithmetic example. Measure actual peaks on hardware.
+* Check the four D-rank `UlaCache TP4 C4 preflight` lines for the static
+  plan, pinned host usage and separate `runtime_bytes` breakdown. Compare
+  with `UlaCache C4 allocated` for the C4 inventory. A rejected preflight
+  means the trial cannot be reported at those settings.
 * For manual sizing pass both `--device-tokens-per-owner` and
   `--host-tokens-per-owner` in full-token multiples of 256. Both must pass
   the same preflight. A safe GPU working set covers all four consumers'

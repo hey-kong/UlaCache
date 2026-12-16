@@ -1,6 +1,7 @@
 """CPU contracts for TP4 and the pinned V4 Mooncake sender and receiver."""
 
 import ast
+from dataclasses import replace
 import logging
 import os
 from pathlib import Path
@@ -759,6 +760,9 @@ def test_paged_server_batch_is_independent_of_ingress(requests):
     q = align(requests, 4)
     assert cmd[cmd.index("--cuda-graph-max-bs-decode") + 1] == str(q)
     assert env["ULACACHE_C4_RECEIVE_TOKENS"] == "131072"
+    assert "ULACACHE_C4_HBM_BYTES" not in env
+    assert int(env["ULACACHE_C4_GRAPH_BYTES"]) == 2 << 30
+    assert int(env["ULACACHE_C4_COMMUNICATION_BYTES"]) == 1 << 30
     eager, _ = CLI["launch"](CLI["parse"](argv + ["--eager"]))
     assert "--cuda-graph-max-bs-decode" not in eager
     assert eager[eager.index("--cuda-graph-backend-decode") + 1] == "disabled"
@@ -777,14 +781,25 @@ def test_paged_server_batch_is_independent_of_ingress(requests):
         131072,
         2 << 30,
         1 << 30,
+        runtime_slack_bytes=12 << 30,
     )
     minimum = layout.minimum_device
     assert minimum // 4 >= 4 * max(q * 513, 8192) + 16
     assert layout.exported >= q * 513
     usage = layout.usage(minimum, 256)
+    charges = layout.breakdown(minimum, 256)
+    static = ("c4_gpu", "index_keys", "c128", "swa_and_state", "metadata", "workspace")
+    assert usage.device_bytes == sum(charges[name] for name in static)
     assert usage.host_bytes == 20 * (512 + 1) * PAGE_BYTES
     exact = CacheMemoryBudget(usage.device_bytes, usage.host_bytes)
     plan = layout.plan(exact)
+    # Neither the automatic nor the manual plan may charge runtime slack.
+    full = replace(layout, graph_bytes=11 << 30)
+    assert full.runtime_breakdown()["remaining"] == 0
+    assert full.plan(exact) == full.plan(exact, device=minimum, host=256) == plan
+    assert replace(layout, graph_bytes=0).plan(exact) == plan
+    with pytest.raises(ValueError, match="runtime slack"):
+        replace(full, communication_bytes=(1 << 30) + 1)
     assert plan.device_token_capacity_per_owner == minimum
     assert plan.host_token_capacity_per_owner == 256
     assert plan.usable_history_token_capacity(256) == 4 * (minimum + 256) - 256
@@ -898,8 +913,9 @@ def test_profile_uses_limiting_rank_and_binds_native_history(srt, monkeypatch, h
             op == torch.distributed.ReduceOp.MIN
             and group is parallel.attn_tp_group.cpu_group
         )
-        assert t.tolist() == [21 << 30, (16 - 10) * 2**30 // 4]
+        assert t.tolist() == [21 << 30, (16 - 10) * 2**30 // 4, 12 << 30]
         t[0] = hbm << 30
+        t[2] = 3 << 30  # Another rank has only enough slack for the defaults.
 
     monkeypatch.setattr(torch.distributed, "all_reduce", reduce)
     for key in os.environ.copy():
@@ -908,7 +924,7 @@ def test_profile_uses_limiting_rank_and_binds_native_history(srt, monkeypatch, h
     monkeypatch.setenv("ULACACHE_C4_RECEIVE_TOKENS", "131072")
     monkeypatch.setenv("ULACACHE_C4_HBM_BYTES", str(21 << 30))
     install_native_paged_admission(load_model_configuration(CLI["PROFILE"]).pool)
-    builder = NS(is_draft_worker=False)
+    builder = NS(is_draft_worker=False, _ulacache_runtime_slack_bytes=12 << 30)
     native = Native(builder)
     n = native.calculate_pool_sizes(22 << 30, 256)
     bound = builder._ulacache_paged_configuration
@@ -983,6 +999,14 @@ def test_profile_uses_limiting_rank_and_binds_native_history(srt, monkeypatch, h
     assert native.calculate_pool_sizes_from_max_tokens(n, 256) == n
     with pytest.raises(ValueError, match="resize"):
         native.calculate_pool_sizes_from_max_tokens(n - 256, 256)
+    monkeypatch.setenv("ULACACHE_C4_GRAPH_BYTES", str((2 << 30) + 1))
+    with pytest.raises(ValueError, match="runtime slack"):
+        native.calculate_pool_sizes(22 << 30, 256)
+    # Eager ignores the graph estimate. It needs 64 workspace rows, not
+    # the 68-row capture bucket, so its static capacity may also grow.
+    graph.decode.backend = "disabled"
+    assert native.calculate_pool_sizes(22 << 30, 256) >= n
+    assert builder._ulacache_paged_configuration.maximum_padded_query_count == 64
     monkeypatch.setenv("ULACACHE_C4_RECEIVE_TOKENS", "4096")
     with pytest.raises(ValueError, match="full page-aligned"):
         native.calculate_pool_sizes(22 << 30, 256)
