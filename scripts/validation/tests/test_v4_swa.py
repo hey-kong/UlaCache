@@ -141,23 +141,38 @@ def test_v4_swa_resolution_and_pool_bytes(tmp_path, monkeypatch, role, ratio):
         monkeypatch.setattr(base, "ranks_per_host", lambda: 4)
         monkeypatch.setattr(base, "host_memory_budget_bytes", lambda **kw: budget)
         with rt.get_parallel().override(
-            attn_tp_group=NS(cpu_group=object()), attn_tp_rank=0
+            attn_tp_group=NS(cpu_group=object()),
+            attn_tp_rank=0,
+            world_group=NS(cpu_group=object()),
         ):
             if ratio is not None:
                 assert planner.swa_cap_tokens is None
                 with pytest.raises(ValueError, match="capped SWA"):
                     kvc.config_from_budget(budget)
                 return
+            # The native profiler sees 75 GiB before weights and 43.25 GiB
+            # free afterwards. Resident allocations are already reflected here.
+            assert "ULACACHE_C4_HBM_BYTES" not in env
+            with (
+                patch(
+                    "sglang.srt.mem_cache.kv_cache_configurator.get_available_gpu_memory",
+                    return_value=43.25,
+                ) as free,
+                patch.object(
+                    C4Capacity, "plan", autospec=True, side_effect=C4Capacity.plan
+                ) as plan,
+            ):
+                sizes = kvc._resolve_memory_pool_config(75)
+            free.assert_called_once()
+            geometry = plan.call_args.args[0]
+            assert geometry.runtime_breakdown() == dict(
+                slack=11520 << 20,
+                graph=2 << 30,
+                communication=1 << 30,
+                remaining=8448 << 20,
+            )
             with pytest.raises(ValueError, match="minimum device working set"):
                 kvc.config_from_budget(1 << 30)
-            with patch.object(
-                C4Capacity, "plan", autospec=True, side_effect=C4Capacity.plan
-            ) as plan:
-                with patch.object(
-                    KVCacheConfigurator, "_profile_available_bytes", return_value=budget
-                ):
-                    sizes = kvc._resolve_memory_pool_config(80)
-            geometry = plan.call_args.args[0]
         assert sizes.max_running_requests == 256
         bound = kvc._ulacache_paged_configuration
         assert sizes.swa_max_total_num_tokens == planner.swa_cap_tokens > 0
@@ -165,7 +180,12 @@ def test_v4_swa_resolution_and_pool_bytes(tmp_path, monkeypatch, role, ratio):
             sizes.full_max_total_num_tokens
             == bound.allocation_plan.usable_history_token_capacity(256)
         )
-        assert bound.allocation_plan.memory_usage.device_bytes <= budget
+        assert bound.allocation_plan.memory_budget.device_bytes == budget
+        assert (
+            budget - (3 << 30)
+            < bound.allocation_plan.memory_usage.device_bytes
+            <= budget
+        )
         charges = geometry.breakdown(
             bound.device_full_token_capacity, bound.host_full_token_capacity
         )

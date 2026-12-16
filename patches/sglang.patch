@@ -5659,18 +5659,57 @@ index 488fa72667dd7990735c44840cf4750c9bc1b019..f13c6a77d12ca6c9373cf61cc8a106a2
          tp_cache_group=get_dp_tp_group().cpu_group,
          attn_cp_cache_group=parallel.attn_cp_group.cpu_group,
 diff --git a/python/sglang/srt/mem_cache/kv_cache_configurator.py b/python/sglang/srt/mem_cache/kv_cache_configurator.py
-index f49dd58f7e44be89472920f6b78e45dc5abdfdc3..f7bc158eeb15d432160d124878d9f54c64fff4bd 100644
+index f49dd58f7e44be89472920f6b78e45dc5abdfdc3..9313338c9e688b144b4b430cd504b5c205f1a9aa 100644
 --- a/python/sglang/srt/mem_cache/kv_cache_configurator.py
 +++ b/python/sglang/srt/mem_cache/kv_cache_configurator.py
-@@ -335,6 +335,7 @@ class KVCacheConfigurator:
+@@ -3,6 +3,7 @@ from __future__ import annotations
+ import gc
+ import logging
+ import math
++import os
+ from dataclasses import dataclass, field
+ from typing import TYPE_CHECKING, Any, Optional
+ 
+@@ -335,6 +336,8 @@ class KVCacheConfigurator:
      kv_shard_group: Optional[GroupCoordinator] = field(init=False)
      is_hybrid_swa_mtp_draft: bool = field(init=False)
      draft_swa_full_capacity: bool = field(init=False)
 +    _ulacache_paged_configuration: Any = field(init=False, default=None, repr=False)
++    _ulacache_runtime_slack_bytes: int = field(init=False, default=0, repr=False)
  
      def __post_init__(self) -> None:
          self.mambaish_config = mambaish_config(self.model_config)
-@@ -460,8 +461,15 @@ class KVCacheConfigurator:
+@@ -437,12 +440,29 @@ class KVCacheConfigurator:
+ 
+         sizes = self._derive_pool_sizes(config=config)
+ 
++        # Startup telemetry only. Resident weights and communication buffers
++        # already affected the free-memory sample used by the native profiler.
++        before_pool = None
++        if (
++            self.device == "cuda"
++            and "ULACACHE_PD_OVERLAP" in os.environ
++            and is_deepseek_v4(self.model_config.hf_config)
++        ):
++            before_pool = torch.cuda.memory_allocated(self.gpu_id)
+         pools = self._init_pools(
+             sizes=sizes,
+             req_to_token_pool=self.req_to_token_pool,
+             token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
+         )
+ 
++        if before_pool is not None:
++            after_pool = torch.cuda.memory_allocated(self.gpu_id)
++            logger.info(
++                "UlaCache V4 pool rank=%d role=%s torch_allocated_bytes=%d pool_delta_bytes=%d",
++                get_parallel().tp_rank, get_disagg().disaggregation_mode,
++                after_pool, after_pool - before_pool,
++            )
++
+         swa_max_total_num_tokens = sizes.swa_max_total_num_tokens
+         alloc = pools.token_to_kv_pool_allocator
+         if not self.is_draft_worker and is_swa_req_ring(alloc):
+@@ -460,8 +480,15 @@ class KVCacheConfigurator:
              f"avail mem={get_available_gpu_memory(self.device, self.gpu_id):.2f} GB"
          )
  
@@ -5687,7 +5726,7 @@ index f49dd58f7e44be89472920f6b78e45dc5abdfdc3..f7bc158eeb15d432160d124878d9f54c
              max_running_requests=sizes.max_running_requests,
              full_max_total_num_tokens=sizes.full_max_total_num_tokens,
              swa_max_total_num_tokens=swa_max_total_num_tokens,
-@@ -1628,6 +1636,9 @@ class KVCacheConfigurator:
+@@ -1628,6 +1655,9 @@ class KVCacheConfigurator:
          # selected by swapping in the PageMajorMHATokenToKVPool subclass. The
          # default keeps upstream's per-layer layout. The Mamba state pool is routed
          # separately via `mamba_envelope_layout` on the req-to-token pool above.
@@ -5697,7 +5736,7 @@ index f49dd58f7e44be89472920f6b78e45dc5abdfdc3..f7bc158eeb15d432160d124878d9f54c
          enable_page_major = self._page_major_enabled()
          mha_pool_class = self._resolve_kv_pool_class(
              kind="mha",
-@@ -1763,6 +1774,7 @@ class KVCacheConfigurator:
+@@ -1763,6 +1793,7 @@ class KVCacheConfigurator:
          c4_state_dtype: Optional[torch.dtype],
          c128_state_dtype: Optional[torch.dtype],
          req_to_token_pool: ReqToTokenPool,
@@ -5705,7 +5744,7 @@ index f49dd58f7e44be89472920f6b78e45dc5abdfdc3..f7bc158eeb15d432160d124878d9f54c
      ) -> KVCache:
          swa_page_size = get_schedule().page_size
          if not _is_npu:
-@@ -1793,7 +1805,7 @@ class KVCacheConfigurator:
+@@ -1793,7 +1824,7 @@ class KVCacheConfigurator:
              pool_cls = DSV4NPUTokenToKVPool
              kv_layout_kwargs = {}
          else:
@@ -5714,7 +5753,7 @@ index f49dd58f7e44be89472920f6b78e45dc5abdfdc3..f7bc158eeb15d432160d124878d9f54c
              kv_layout, compressed_kv_layout = select_dsv4_kv_layout()
              kv_layout_kwargs = dict(
                  kv_layout=kv_layout, compressed_kv_layout=compressed_kv_layout
-@@ -2054,6 +2066,17 @@ class KVCacheConfigurator:
+@@ -2054,6 +2085,17 @@ class KVCacheConfigurator:
              pool_kwargs["layer_shard_size"] = dsa_cp_layer_shard_size
          else:
              PoolCls = dsa_pool_class
@@ -5732,7 +5771,7 @@ index f49dd58f7e44be89472920f6b78e45dc5abdfdc3..f7bc158eeb15d432160d124878d9f54c
          if self.loc_space_scale > 1:
              pool_kwargs["dcp_replicated"] = True
          if _should_elide_dsa_index_k(is_draft_worker=self.is_draft_worker):
-@@ -2485,6 +2508,21 @@ class KVCacheConfigurator:
+@@ -2485,6 +2527,21 @@ class KVCacheConfigurator:
          token_to_kv_pool_allocator: Optional[BaseTokenToKVPoolAllocator],
      ) -> BaseTokenToKVPoolAllocator:
          # Initialize token_to_kv_pool_allocator
@@ -5754,6 +5793,15 @@ index f49dd58f7e44be89472920f6b78e45dc5abdfdc3..f7bc158eeb15d432160d124878d9f54c
          need_sort = get_disagg().disaggregation_mode in ("decode", "prefill")
          if token_to_kv_pool_allocator is None:
              if _is_npu and (
+@@ -2716,6 +2773,8 @@ class KVCacheConfigurator:
+             is_multimodal=self.model_config.is_multimodal,
+             mm_feature_transport=get_mm().mm_feature_transport,
+         )
++        # Expose the same runtime allowance to C4 without re-sampling free HBM.
++        self._ulacache_runtime_slack_bytes = int(slack_gb * (1 << 30))
+         rest_memory = available_gpu_memory - slack_gb - mm_reservation_gb
+         if self.mambaish_config is not None:
+             rest_memory = self._handle_max_mamba_cache(rest_memory)
 diff --git a/python/sglang/srt/mem_cache/memory_pool.py b/python/sglang/srt/mem_cache/memory_pool.py
 index 5cc72238dc95956dc5919c0fb8ea6ac85c5c3972..d3721c76a73978d63a1b32fe471a95a86922ef9c 100644
 --- a/python/sglang/srt/mem_cache/memory_pool.py
@@ -10751,10 +10799,10 @@ index 0000000000000000000000000000000000000000..fcb0f0479bb11186edca3b0cceb572d6
 +    return _owner_binding
 diff --git a/python/sglang/srt/ulacache/native_cache_admission.py b/python/sglang/srt/ulacache/native_cache_admission.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..a38ffa032a2588c8817bf7ba53324515495bcb15
+index 0000000000000000000000000000000000000000..e47bd1d9b38783ee93f0ab9f217535315a66273c
 --- /dev/null
 +++ b/python/sglang/srt/ulacache/native_cache_admission.py
-@@ -0,0 +1,273 @@
+@@ -0,0 +1,277 @@
 +"""Bind one logical history namespace to the original native pool sizing APIs."""
 +
 +
@@ -10871,9 +10919,11 @@ index 0000000000000000000000000000000000000000..a38ffa032a2588c8817bf7ba53324515
 +    if host_cap is not None:
 +        host_free = min(host_free, host_cap // owners)
 +    budgets = torch.tensor([min(available_bytes, setting('HBM_BYTES', available_bytes)),
-+        host_free], dtype=torch.int64, device='cpu')
++        host_free, native._ulacache_builder._ulacache_runtime_slack_bytes],
++        dtype=torch.int64, device='cpu')
 +    dist.all_reduce(budgets, op=dist.ReduceOp.MIN, group=group)
-+    budget = CacheMemoryBudget(*budgets.tolist())
++    static_bytes, host_bytes, runtime_slack_bytes = budgets.tolist()
++    budget = CacheMemoryBudget(static_bytes, host_bytes)
 +    capture = graph.decode.backend == 'full'
 +    queries = align(requests, 4)
 +    if capture:
@@ -10901,7 +10951,7 @@ index 0000000000000000000000000000000000000000..a38ffa032a2588c8817bf7ba53324515
 +        swa_and_state_bytes=math.ceil(native._get_swa_fixed_bytes()
 +            + native._get_c128_state_fixed_bytes(requests)
 +            + swa_page_bytes + align(ring + 1, 4) * state_row_bytes),
-+        receive_tokens=receive_tokens,
++        receive_tokens=receive_tokens, runtime_slack_bytes=runtime_slack_bytes,
 +        graph_bytes=setting('GRAPH_BYTES', 2 << 30) if capture else 0,
 +        communication_bytes=setting('COMMUNICATION_BYTES', 1 << 30))
 +    plan = geometry.plan(budget, device=setting('DEVICE_TOKENS'), host=setting('HOST_TOKENS'),
@@ -10909,8 +10959,10 @@ index 0000000000000000000000000000000000000000..a38ffa032a2588c8817bf7ba53324515
 +    device = plan.device_token_capacity_per_owner
 +    cpu = plan.host_token_capacity_per_owner
 +    logging.getLogger(__name__).info(
-+        'UlaCache TP4 C4 preflight rank=%d queries=%d writes=%d plan=%s bytes=%s',
-+        parallel.attn_tp_rank, queries, writes, plan, geometry.breakdown(device, cpu))
++        'UlaCache TP4 C4 preflight rank=%d queries=%d writes=%d available_bytes=%d '
++        'plan=%s bytes=%s runtime_bytes=%s',
++        parallel.attn_tp_rank, queries, writes, available_bytes, plan,
++        geometry.breakdown(device, cpu), geometry.runtime_breakdown())
 +    return replace(configuration, device_full_token_capacity=device, host_full_token_capacity=cpu,
 +        maximum_write_record_count=writes, maximum_padded_query_count=queries, allocation_plan=plan)
 +
@@ -17734,7 +17786,7 @@ index 0000000000000000000000000000000000000000..0211afcdfa9d339e72dbc216a214e1da
 +    ModelRunner.forward = forward
 diff --git a/python/sglang/srt/ulacache/v0522_dpa.py b/python/sglang/srt/ulacache/v0522_dpa.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..3f3407ec87c4bd47416da857582dedce503bf1d6
+index 0000000000000000000000000000000000000000..a2e303156e6ae144ba59a7579614ae0c7dc7a75f
 --- /dev/null
 +++ b/python/sglang/srt/ulacache/v0522_dpa.py
 @@ -0,0 +1,452 @@
@@ -17756,7 +17808,7 @@ index 0000000000000000000000000000000000000000..3f3407ec87c4bd47416da857582dedce
 +
 +FRAMEWORK_COMMIT = 'baa9befa381511cd4d56f83980951e5a45fffc6d'
 +PARENT_FILES = {'sglang.srt.mem_cache.memory_pool': 'ce1ea806071a289753675b5d5b56e3804c9658183817dfa7272dfb1899907c03',
-+ 'sglang.srt.mem_cache.kv_cache_configurator': '4aef912f60ccdb8c8676f92953af216629e765bd8542ff93c56aa12805de9886',
++ 'sglang.srt.mem_cache.kv_cache_configurator': 'e07118542e47c56fb0107320a4b2f0436b72235a35f1dcd2758e0b1833d3bc0e',
 + 'sglang.srt.mem_cache.allocator.paged': 'b5889350d3d2b7d67cf4b119f1a963743d467274c8d0fca05c5bffe64d2c96b2',
 + 'sglang.srt.model_executor.pool_configurator': 'f7f29aef4a5a78b0a2538be1fdbd5e22e8b85cbcdefc9dc9735a0da1f437ed36',
 + 'sglang.srt.runtime_context': '1b4e9cc6d9afa941d7d4619dab1f434a5b83072fe60f165008e68c3740e54aab',
